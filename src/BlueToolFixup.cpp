@@ -12,8 +12,11 @@
 #include <Headers/kern_util.hpp>
 #include <Headers/kern_version.hpp>
 #include <Headers/kern_devinfo.hpp>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/usb/IOUSBHostDevice.h>
 #include <sys/ubc.h>
+#include "BtdAdvAddress.hpp"
 #include "BtdRpaDerive.hpp"
 
 
@@ -671,6 +674,17 @@ static_assert(sizeof(kSonomaDupFind) == sizeof(kSonomaDupReplace), "scan filter 
 
 static bool shouldPatchSpecAdvSets = false;
 static bool shouldPatchScanDuplicates = false;
+static bool shouldPatchAdvAddresses = false;
+
+static mach_vm_address_t orig_device_request {};
+static IOLock *advAddressLock = nullptr;
+static btd::adv::State advAddressState {};
+static void *advAddressOwner = nullptr;
+static uint32_t advAddressSetCount = 0;
+static uint32_t advAddressReassertCount = 0;
+static uint32_t advAddressFailureCount = 0;
+static bool advAddressHookLogged = false;
+static constexpr uint32_t kAdvAddressTimeoutMs = 1000;
 
 static constexpr size_t kBoardIdSize = sizeof("Mac-F60DEB81FF30ACF6");
 static constexpr size_t kBoardIdSizeLegacy = sizeof("Mac-F22586C8");
@@ -844,6 +858,141 @@ static bool searchAndPatchNamedWithMask(const void *haystack, size_t haystackSiz
 }
 
 
+static bool isIntelBluetoothController(void *object)
+{
+    auto *entry = static_cast<IORegistryEntry *>(object);
+    auto *vendor = OSDynamicCast(OSNumber, entry->getProperty("idVendor"));
+    if (!vendor || vendor->unsigned32BitValue() != 0x8087)
+        return false;
+    if (auto *name = OSDynamicCast(OSString, entry->getProperty("USB Product Name")))
+        return name->isEqualTo("Bluetooth USB Host Controller");
+    auto *deviceClass = OSDynamicCast(OSNumber, entry->getProperty("bDeviceClass"));
+    return deviceClass && deviceClass->unsigned32BitValue() == 0xe0;
+}
+
+static void publishAdvAddressCounters()
+{
+    auto *root = IORegistryEntry::getRegistryRoot();
+    if (!root)
+        return;
+    root->setProperty("BlueToolAdvSetAddresses",
+        __atomic_load_n(&advAddressSetCount, __ATOMIC_RELAXED), 32);
+    root->setProperty("BlueToolAdvReassertAddresses",
+        __atomic_load_n(&advAddressReassertCount, __ATOMIC_RELAXED), 32);
+    root->setProperty("BlueToolAdvAddressFailures",
+        __atomic_load_n(&advAddressFailureCount, __ATOMIC_RELAXED), 32);
+}
+
+static IOReturn patched_device_request(void *that, IOService *provider,
+    StandardUSB::DeviceRequest &request, void *data, IOMemoryDescriptor *descriptor,
+    unsigned int &length, IOUSBHostCompletion *completion, uint32_t timeout);
+
+static IOReturn sendAdvHciCommand(void *that, IOService *provider,
+    const StandardUSB::DeviceRequest &request, const uint8_t *bytes, size_t size,
+    uint32_t timeout)
+{
+    auto *buffer = IOBufferMemoryDescriptor::withBytes(bytes, size, kIODirectionOut);
+    if (!buffer)
+        return kIOReturnNoMemory;
+
+    StandardUSB::DeviceRequest extraRequest = request;
+    extraRequest.wLength = uint16_t(size);
+    unsigned int extraLength = static_cast<unsigned int>(size);
+    const uint32_t boundedTimeout = !timeout || timeout > kAdvAddressTimeoutMs ?
+        kAdvAddressTimeoutMs : timeout;
+
+    IOReturn result = buffer->prepare(kIODirectionOut);
+    if (result == kIOReturnSuccess) {
+        result = FunctionCast(patched_device_request, orig_device_request)(
+            that, provider, extraRequest, nullptr, buffer, extraLength, nullptr,
+            boundedTimeout);
+        buffer->complete(kIODirectionOut);
+    }
+    buffer->release();
+    return result;
+}
+
+static IOReturn patched_device_request(void *that, IOService *provider,
+    StandardUSB::DeviceRequest &request, void *data, IOMemoryDescriptor *descriptor,
+    unsigned int &length, IOUSBHostCompletion *completion, uint32_t timeout)
+{
+    uint8_t command[32] = {};
+    size_t commandLength = 0;
+    if (advAddressLock &&
+        (request.bmRequestType == 0x20 || request.bmRequestType == 0x21) &&
+        isIntelBluetoothController(that)) {
+        if (data) {
+            commandLength = min(size_t(request.wLength), sizeof(command));
+            lilu_os_memcpy(command, data, commandLength);
+        } else if (descriptor &&
+            descriptor->prepare(kIODirectionOut) == kIOReturnSuccess) {
+            commandLength = min(size_t(descriptor->getLength()), sizeof(command));
+            descriptor->readBytes(0, command, commandLength);
+            descriptor->complete(kIODirectionOut);
+        }
+    }
+
+    btd::adv::Action action = {};
+    if (commandLength >= 3) {
+        IOLockLock(advAddressLock);
+        if (advAddressOwner != that) {
+            advAddressState = btd::adv::State{};
+            advAddressOwner = that;
+        }
+        action = btd::adv::observe(advAddressState, command, commandLength);
+        IOLockUnlock(advAddressLock);
+    }
+
+    if (action.sendLegacyScanAddress) {
+        static constexpr uint8_t fixedAddress[6] = {0x94, 0x50, 0x64, 0xd0, 0x78, 0x6b};
+        uint8_t resetAddress[9] = {0x05, 0x20, 0x06};
+        lilu_os_memcpy(resetAddress + 3, fixedAddress, sizeof(fixedAddress));
+        if (sendAdvHciCommand(that, provider, request, resetAddress,
+                sizeof(resetAddress), timeout) != kIOReturnSuccess)
+            __atomic_add_fetch(&advAddressFailureCount, 1, __ATOMIC_RELAXED);
+    }
+
+    for (unsigned i = 0; i < action.beforeCount; ++i) {
+        const IOReturn addressResult = sendAdvHciCommand(that, provider, request,
+            action.before[i], sizeof(action.before[i]), timeout);
+        if (addressResult == kIOReturnSuccess) {
+            __atomic_add_fetch(&advAddressReassertCount, 1, __ATOMIC_RELAXED);
+        } else {
+            IOLockLock(advAddressLock);
+            if (advAddressOwner == that)
+                advAddressState.needReassert |= 1U << action.beforeHandle[i];
+            IOLockUnlock(advAddressLock);
+            __atomic_add_fetch(&advAddressFailureCount, 1, __ATOMIC_RELAXED);
+        }
+    }
+
+    const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(
+        that, provider, request, data, descriptor, length, completion, timeout);
+
+    if (action.sendAfter) {
+        const IOReturn addressResult = result == kIOReturnSuccess ?
+            sendAdvHciCommand(that, provider, request, action.after,
+                action.afterLength, timeout) : result;
+        if (addressResult == kIOReturnSuccess) {
+            __atomic_add_fetch(&advAddressSetCount, 1, __ATOMIC_RELAXED);
+        } else {
+            IOLockLock(advAddressLock);
+            if (advAddressOwner == that)
+                advAddressState.addressedSets &= ~(1U << action.after[3]);
+            IOLockUnlock(advAddressLock);
+            __atomic_add_fetch(&advAddressFailureCount, 1, __ATOMIC_RELAXED);
+        }
+    }
+
+    if (action.sendLegacyScanAddress || action.beforeCount || action.sendAfter) {
+        publishAdvAddressCounters();
+        if (!__atomic_exchange_n(&advAddressHookLogged, true, __ATOMIC_RELAXED))
+            SYSLOG(MODULE_SHORT, "[advaddr] per-set LE random addresses active");
+    }
+    return result;
+}
+
+
 #pragma mark - Patched functions
 
 static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_object_offset_t page_offset, const void *data, int *validated_p, int *tainted_p, int *nx_p) {
@@ -1008,11 +1157,48 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
 
 #pragma mark - Patches on start/stop
 
+static const char *usbHostPaths[] {
+    "/System/Library/Extensions/IOUSBHostFamily.kext/Contents/MacOS/IOUSBHostFamily"
+};
+static KernelPatcher::KextInfo usbHostInfo {
+    "com.apple.iokit.IOUSBHostFamily", usbHostPaths, 1, {true}, {},
+    KernelPatcher::KextInfo::Unloaded
+};
+
 static void pluginStart() {
     SYSLOG(MODULE_SHORT, "start");
     // There is no point in routing cs_validate_range, because this kext should only be running on Monterey+
     if (getKernelVersion() < KernelVersion::Monterey)
         return;
+
+    const bool intelAirDrop = !checkKernelArgument("-btlfxnointel");
+    shouldPatchAdvAddresses = intelAirDrop || checkKernelArgument("-btlfxadvaddr");
+    if (shouldPatchAdvAddresses) {
+        advAddressLock = IOLockAlloc();
+        if (advAddressLock) {
+            lilu.onKextLoadForce(&usbHostInfo, 1,
+                [](void *, KernelPatcher &patcher, size_t index,
+                    mach_vm_address_t address, size_t size) {
+                if (index != usbHostInfo.loadIndex)
+                    return;
+                KernelPatcher::RouteRequest route(
+                    "__ZN15IOUSBHostDevice13deviceRequestEP9IOServiceRN11StandardUSB13DeviceRequestEPvP18IOMemoryDescriptorRjP19IOUSBHostCompletionj",
+                    patched_device_request, orig_device_request);
+                const bool routed = patcher.routeMultiple(index, &route, 1, address, size);
+                if (!routed) {
+                    SYSLOG(MODULE_SHORT, "[advaddr] failed to route USB HCI requests");
+                    patcher.clearError();
+                } else {
+                    SYSLOG(MODULE_SHORT, "[advaddr] USB HCI address hook routed");
+                }
+                if (auto *root = IORegistryEntry::getRegistryRoot())
+                    root->setProperty("BlueToolAdvAddressHook", routed ? 1 : 0, 32);
+            });
+        } else {
+            SYSLOG(MODULE_SHORT, "[advaddr] no lock for per-set LE addresses");
+        }
+    }
+
     lilu.onPatcherLoadForce([](void *user, KernelPatcher &patcher) {
         // The Intel AirDrop patches (advertising sets, RPA substitution, BE200 stored key) are on by default: every
         // one of them only fires on a bluetoothd page whose bytes match, so a build that doesn't fit is left alone.

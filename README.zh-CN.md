@@ -19,6 +19,7 @@ Sonoma 14、Sequoia 15、Tahoe 26、macOS 27 · x86_64 · Eric-AirportItlwm 的�
 | LE 扩展广播与扫描 | macOS 15 Sequoia | 🧪 已按 15.8 系列补齐特征码，待端到端验证。 |
 | LE 扩展广播与扫描 | macOS 14 Sonoma | 🧪 已按 14.8.9 补齐特征码，并在 14.6.1 的 bluetoothd 上核对，待端到端验证。 |
 | LE 扩展广播与扫描 | macOS 27 | 🧪 已在 27.2.1 的 bluetoothd 里找到对应位置并离线核对，待端到端验证。 |
+| 每个广播集的 LE 随机地址 | macOS 26 Tahoe | 🧪 HCI 状态机测试通过，控制器实际下发和隔空发现待验证。 |
 | 即时热点私有地址连接 | macOS 26 Tahoe、macOS 14 Sonoma、macOS 27 | 🧪 RPA 地址推导已在 25E246、25G229、14.6.1、27.2.1 上离线核对，待验证热点加入和重连。 |
 | `bluetoothd` 的 APFS 分页 SIGBUS 修复 | macOS 26 Tahoe、macOS 27 | 🧪 x86_64 Debug 已构建核验，待实机。 |
 
@@ -37,13 +38,15 @@ BlueToolFixup 可独立于 AirportItlwm 运行。隔空投送传文件还需要 
 
 ### 启动参数
 
-当前源码默认在特征码命中时应用 LE 广播、扫描、关闭扫描重复过滤、RPA 和 FastConnect A2DP 补丁。`-itlawdl` 开启 AirportItlwm 的
-AWDL，蓝牙补丁独立按自己的默认设置运行。旧版以随包说明为准。
+当前源码默认在特征码命中时应用 LE 广播、扫描、关闭扫描重复过滤、RPA 和 FastConnect A2DP 补丁。同一路径通过 HCI 0x2035
+为每个扩展广播集保存并设置自己的随机地址，并在该广播集首次启用前再次下发。`-itlawdl` 开启 AirportItlwm 的 AWDL，
+蓝牙补丁独立按自己的默认设置运行。旧版以随包说明为准。
 
 | 参数 | 作用 |
 |---|---|
 | `-btlfxa2dpcheck` | 搭配 `-btlfxnointel` 时，单独启用 FastConnect A2DP 的 Read Clock 应对补丁。 |
 | `-btlfxadvsets` | 搭配 `-btlfxnointel` 时，单独重新启用 LE 扩展广播和扫描补丁。 |
+| `-btlfxadvaddr` | 搭配 `-btlfxnointel` 时，单独启用每个广播集的 LE 随机地址处理。 |
 | `-btlfxnodup` | 搭配 `-btlfxnointel -btlfxadvsets` 时，在匹配的 Sonoma、Sequoia 和 Tahoe 版本上单独关闭扫描重复过滤。 |
 | `-btlfxrpa` | 搭配 `-btlfxnointel` 时，单独重新启用私有地址过滤列表补丁。 |
 | `-btlfxnointel` | 关掉默认的 Intel 补丁，单项参数仍能打开对应功能。 |
@@ -53,6 +56,9 @@ AWDL，蓝牙补丁独立按自己的默认设置运行。旧版以随包说明�
 
 复现前运行 `Collect-EricWirelessDiagnostics.command`，选择蓝牙设备发现。写明蓝牙控制器型号、macOS 构建号
 及设备是否出现。含系统切片的 ZIP 请私下发送。蓝牙问题可以发到本仓库的 [Issue](https://github.com/Ersiter/Eric-BlueToolFixup/issues)。
+
+I/O Registry 中的 `BlueToolAdvAddressHook`、`BlueToolAdvSetAddresses`、`BlueToolAdvReassertAddresses` 和
+`BlueToolAdvAddressFailures` 分别表示 USB HCI 钩子是否安装，以及地址命令在传输层是否完成。
 
 ## 编译
 
@@ -65,7 +71,7 @@ git -C build/BrcmPatchRAM checkout --detach 65389020769837e92e9fb939bac34bd9a3e2
 git clone https://github.com/acidanthera/MacKernelSDK.git build/BrcmPatchRAM/MacKernelSDK
 git -C build/BrcmPatchRAM/MacKernelSDK checkout --detach 3f750085caa17ec3a7880f11c11bf4f48cd6a164
 cp -R /path/to/Lilu.kext build/BrcmPatchRAM/
-cp src/BlueToolFixup.cpp src/BtdRpaDerive.hpp build/BrcmPatchRAM/BrcmPatchRAM/
+cp src/BlueToolFixup.cpp src/BtdAdvAddress.hpp src/BtdRpaDerive.hpp build/BrcmPatchRAM/BrcmPatchRAM/
 cd build/BrcmPatchRAM
 xcodebuild -project BrcmPatchRAM.xcodeproj -target BlueToolFixup -configuration Debug \
   ARCHS=x86_64 CODE_SIGNING_ALLOWED=NO SYMROOT="$PWD/products" OBJROOT="$PWD/obj" build
@@ -82,6 +88,8 @@ kext 在构建目录下的 `products/Debug/BlueToolFixup.kext`。发布的 Relea
 
 - [Acidanthera](https://github.com/acidanthera) 与 Dhinak G：BlueToolFixup、Lilu 和 MacKernelSDK。
 - [crazyhulk](https://github.com/crazyhulk) 与 [ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm)：BLE 补丁参考。
+- BTLEAdvFixup 工作确认了每个广播集使用独立随机地址以及首次启用前重发的顺序要求；本仓库在 BlueToolFixup 内
+  独立实现该 HCI 状态机，因此继续以单个 GPL-2.0 kext 分发。
 - [IntelBTUnified](https://github.com/laguillo/IntelBTUnified/releases/tag/v1.0.1)：压缩页 SIGBUS 的诊断和处理思路。
 - [OpenIntelWireless](https://github.com/OpenIntelWireless/IntelBluetoothFirmware) 与贡献者：Intel 蓝牙固件加载和 HCI 补丁。
 
