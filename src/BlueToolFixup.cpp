@@ -1042,7 +1042,8 @@ static void pluginStart() {
             shouldPatchNvramCheck = checkKernelArgument("-btlfxnvramcheck");
         shouldPatchA2DPCheck = intelAirDrop || checkKernelArgument("-btlfxa2dpcheck");
         shouldPatchSpecAdvSets = intelAirDrop || checkKernelArgument("-btlfxadvsets");
-        shouldPatchScanDuplicates = shouldPatchSpecAdvSets && checkKernelArgument("-btlfxnodup");
+        shouldPatchScanDuplicates = shouldPatchSpecAdvSets &&
+            (intelAirDrop || checkKernelArgument("-btlfxnodup"));
         if (shouldPatchSpecAdvSets)
             SYSLOG(MODULE_SHORT, "[advsets] extended LE advertising and scanning patches enabled");
         if (shouldPatchA2DPCheck)
