@@ -48,7 +48,8 @@ BlueToolFixup runs independently of AirportItlwm. AirDrop transfers also need wo
 
 On the current source, BlueToolFixup tries the LE advertising, scanning, duplicate filter bypass, RPA and FastConnect A2DP patches by default when
 their signatures match. The same path supplies each extended advertising set with its own random address using HCI 0x2035, including a reassert
-immediately before the set's first enable. `-itlawdl` enables AWDL in AirportItlwm. The Bluetooth defaults apply independently.
+before the set's first enable and after fallback privacy-address changes. Native per-set addresses stay authoritative.
+`-itlawdl` enables AWDL in AirportItlwm. The Bluetooth defaults apply independently.
 Follow the package note when using an older build.
 
 | Argument | Effect |

@@ -916,7 +916,7 @@ static IOReturn patched_device_request(void *that, IOService *provider,
     StandardUSB::DeviceRequest &request, void *data, IOMemoryDescriptor *descriptor,
     unsigned int &length, IOUSBHostCompletion *completion, uint32_t timeout)
 {
-    uint8_t command[32] = {};
+    uint8_t command[3 + UINT8_MAX] = {};
     size_t commandLength = 0;
     if (advAddressLock &&
         (request.bmRequestType == 0x20 || request.bmRequestType == 0x21) &&
