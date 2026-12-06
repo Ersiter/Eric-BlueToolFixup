@@ -5,23 +5,24 @@
 //  Created by Dhinak G on 6/11/21.
 //
 
-
 #include <Headers/plugin_start.hpp>
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_user.hpp>
 #include <Headers/kern_util.hpp>
 #include <Headers/kern_version.hpp>
 #include <Headers/kern_devinfo.hpp>
+#include <Headers/kern_file.hpp>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/usb/IOUSBHostDevice.h>
+#include <kern/clock.h>
 #include <sys/ubc.h>
 #include "BtdAdvAddress.hpp"
-#include "BtdRpaDerive.hpp"
-
+#include "BtdIrk.hpp"
+#include "BtdRuntime.hpp"
+#include "BtdSiteTable.hpp"
 
 #define MODULE_SHORT "btlfx"
-
 
 class EXPORT BlueToolFixup : public IOService {
     OSDeclareDefaultStructors(BlueToolFixup)
@@ -31,7 +32,6 @@ public:
 };
 
 OSDefineMetaClassAndStructors(BlueToolFixup, IOService)
-
 
 IOService *BlueToolFixup::probe(IOService *provider, SInt32 *score) {
     return ADDPR(startSuccess) ? IOService::probe(provider, score) : nullptr;
@@ -48,12 +48,10 @@ bool BlueToolFixup::start(IOService *provider) {
     return true;
 }
 
-
 #pragma mark - Patches
 
 static const uint8_t kSkipUpdateFilePathOriginal[] = "/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate";
 static const uint8_t kSkipUpdateFilePathPatched[]  = "/System/Library/CoreServices/boot.efi";
-
 
 // Workaround 12.4 Beta 3+ bug where macOS may detect the Bluetooth chipset twice
 // Once as internal, and second as an external dongle:
@@ -174,507 +172,34 @@ static const uint8_t kBadChipsetCheckPatched15_4[] =
 // This results in the infamous "connected but no sound" issue for these devices.
 // See: https://github.com/OpenIntelWireless/IntelBluetoothFirmware/issues/462
 // We patch the Fast-Connect A2DP gate to unconditionally force the success path.
-// Enabled with the default Intel patches. -btlfxa2dpcheck can enable it separately.
+// -btlfxa2dpcheck re-enables it separately when -btlfxnointel is set.
 
-// Apple FastConnect A2DP reconnect gate.
-// Replaces "test r14d, r14d; je" with "xor r14d, r14d; jmp" to
-// unconditionally take the audio-publish path.
-
-// macOS 14.x/15.x/16.x (Sonoma/Sequoia/Tahoe)
-static const uint8_t kFastConnectA2DPGateOriginal14_0[] =
-{
-    0x45, 0x85, 0xF6,
-    0x74, 0x25,
-    0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x18
-};
-
-static const uint8_t kFastConnectA2DPGatePatched14_0[] =
-{
-    0x45, 0x31, 0xF6,
-    0xEB, 0x25,
-    0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x18
-};
-
-static const uint8_t kFastConnectA2DPGateMask14_0[] =
-{
-    0xFF, 0xFF, 0xFF,
-    0xFF, 0xFF,
-    0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
-    0xFF, 0xFF, 0xFF
-};
-
-// macOS 12.x/13.x (Monterey/Ventura)
-static const uint8_t kFastConnectA2DPGateOriginal12_0[] =
-{
-    0x85, 0xDB,
-    0x74, 0x25,
-    0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x18
-};
-
-static const uint8_t kFastConnectA2DPGatePatched12_0[] =
-{
-    0x31, 0xDB,
-    0xEB, 0x25,
-    0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x18
-};
-
-static const uint8_t kFastConnectA2DPGateMask12_0[] =
-{
-    0xFF, 0xFF,
-    0xFF, 0xFF,
-    0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
-    0xFF, 0xFF, 0xFF
-};
-
-// LE event mask (0x10017015c on 26.4.1): bluetoothd writes 0x1f (legacy LE events only) when
-// the chipset is 0, so Extended Advertising Report, Advertising Set Terminated, etc. are
-// masked and an extended scan never reports anything. Drop the cmove so the full mask
-// (same as every Apple chipset) is used.
-// test eax, eax; lea rax, [mask1f]; lea rdx, [maskFull]; cmove rdx, rax
-static const uint8_t kLeEventMaskOriginal26[] =
-{
-    0x85, 0xC0,
-    0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x0F, 0x44, 0xD0
-};
-
-static const uint8_t kLeEventMaskPatched26[] =
-{
-    0x85, 0xC0,
-    0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00,
-    0x0F, 0x1F, 0x40, 0x00
-};
-
-// The two lea operands are rip-relative and move with every build, so they are not compared.
-static const uint8_t kLeEventMaskMask26[] =
-{
-    0xFF, 0xFF,
-    0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
-    0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
-    0xFF, 0xFF, 0xFF, 0xFF
-};
-
-// Advertising set random address (0x10050ef2e on 26.4.1): for chipset <= 3 bluetoothd turns
-// off LE Set Advertising Set Random Address, then enables sets whose own address type is
-// random, which the controller rejects with Invalid HCI Command Parameters (0x12).
-// Only skip that one call (jmp +7); the chipset == 0 block after it is left as is.
-// cmp dword [rax+0x334], 3; ja +0x2a -> jmp +7
-static const uint8_t kAdvSetAddrOriginal26[] =
-{
-    0x83, 0xB8, 0x34, 0x03, 0x00, 0x00, 0x03,
-    0x77, 0x2A,
-    0x31, 0xFF, 0xE8, 0x00, 0x00, 0x00, 0x00
-};
-
-static const uint8_t kAdvSetAddrPatched26[] =
-{
-    0x83, 0xB8, 0x34, 0x03, 0x00, 0x00, 0x03,
-    0xEB, 0x07,
-    0x31, 0xFF, 0xE8, 0x00, 0x00, 0x00, 0x00
-};
-
-// The call displacement changes between builds and is not compared.
-static const uint8_t kAdvSetAddrMask26[] =
-{
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    0xFF, 0xFF,
-    0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00
-};
-
-// LE Extended Create Connection (0x10050eb5c on 26.4.1). With extended scanning on, the
-// controller rejects legacy LE Create Connection (0x200d) with Command Disallowed, and after
-// enough of those bluetoothd restarts itself ("Exceed max allowed consecutive command
-// disallowed events"). Feed 1 into the setter of gEnableExtendedCreateConnectionCommand.
-// movzx edi, byte [rbp-0xa2]; call ... -> mov edi, 1; nop2; call ...
-static const uint8_t kExtCreateConnOriginal26[] =
-{
-    0x0F, 0xB6, 0xBD, 0x5E, 0xFF, 0xFF, 0xFF,
-    0xE8, 0x00, 0x00, 0x00, 0x00,
-    0x44, 0x0F, 0xB6, 0xBD, 0x5B, 0xFF, 0xFF, 0xFF,
-    0x44, 0x89, 0xFF,
-    0xE8, 0x00, 0x00, 0x00, 0x00,
-    0x44, 0x8A, 0xB5, 0x63, 0xFF, 0xFF, 0xFF
-};
-
-static const uint8_t kExtCreateConnPatched26[] =
-{
-    0xBF, 0x01, 0x00, 0x00, 0x00, 0x66, 0x90,
-    0xE8, 0x00, 0x00, 0x00, 0x00,
-    0x44, 0x0F, 0xB6, 0xBD, 0x5B, 0xFF, 0xFF, 0xFF,
-    0x44, 0x89, 0xFF,
-    0xE8, 0x00, 0x00, 0x00, 0x00,
-    0x44, 0x8A, 0xB5, 0x63, 0xFF, 0xFF, 0xFF
-};
-
-// The two call displacements are not compared; the following instructions make the site unique.
-static const uint8_t kExtCreateConnMask26[] =
-{
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    0xFF, 0x00, 0x00, 0x00, 0x00,
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    0xFF, 0xFF, 0xFF,
-    0xFF, 0x00, 0x00, 0x00, 0x00,
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
-};
-
-// Advertising set random address before every enable (0x1001f951b on 26.4.1). bluetoothd
-// caches each set's random address and only sends LE Set Advertising Set Random Address
-// when it changed. The Intel controller forgets the address when the set's parameters are
-// rewritten (LE Set Extended Advertising Parameters with a random own address type), so
-// the following enable fails with 0x12 over and over until the address rotates (in an
-// HCI trace: 64693 failures without a fresh 0x2035, 0 with one). Always send it.
-// mov edx, [rdx+rdi+3]; xor edx, [rax+rcx+0xd11]; or edx, r8d; je +0x80 -> nop6
-static const uint8_t kAdvSetAddrResendOriginal26[] =
-{
-    0x8B, 0x54, 0x3A, 0x03,
-    0x33, 0x94, 0x08, 0x11, 0x0D, 0x00, 0x00,
-    0x44, 0x09, 0xC2,
-    0x0F, 0x84, 0x80, 0x00, 0x00, 0x00
-};
-
-static const uint8_t kAdvSetAddrResendPatched26[] =
-{
-    0x8B, 0x54, 0x3A, 0x03,
-    0x33, 0x94, 0x08, 0x11, 0x0D, 0x00, 0x00,
-    0x44, 0x09, 0xC2,
-    0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00
-};
-
-// macOS 15 (Sequoia, Darwin 24) sites, for -btlfxadvsets and the Intel default.
-//
-// Taken from ForbiddenItlwm's BTLEAdvFixup table (GPL-3.0, WarnerATCN / retropineaple), which read them from
-// bluetoothd 24H241 (15.8.3) and found the same bytes in 24H23 (15.8) and 24H232 (15.8.2). The same four edits
-// as on Tahoe, found there by the same log strings ("BT chip support for extended advertisingsets" / "extended
-// scans"): the capability query becomes "mov eax, 1" and the failed check before it stops skipping it, the
-// "turn off Set Advertising Set Random Address" call goes away for chipset <= 3, and
-// gEnableExtendedCreateConnectionCommand is fed 1. Differences from Tahoe: the queries are vtable slots 0x7c0 and
-// 0x848, the chipset field is at 0x2f8 and its "ja" jumps 0x23. The call displacements are not compared.
-//
-// On this build the LE event mask and extended create connection patterns above already match once (ABI report
-// of 24H232), so those two are shared. Not known for Sequoia: the Filter Accept List RPA tables (-btlfxrpa), so
-// Instant Hotspot's private-address connect stays off there. Not checked against a bluetoothd of our own: the
-// first Sequoia machine to run this reports each applied site in the log ("[advsets] ... (Sequoia)").
-static const uint8_t kSeqAdvCapFind[] =
-{
-    0x84, 0xC0, 0x0F, 0x84, 0x38, 0x01, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x08, 0x48, 0x89, 0xC7, 0xFF, 0x91, 0xC0, 0x07, 0x00, 0x00, 0x41, 0x89, 0xC6
-};
-static const uint8_t kExtendedCapReplace[] =
-{
-    0x84, 0xC0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xE8, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x08, 0x48, 0x89, 0xC7, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x90, 0x41, 0x89, 0xC6
-};
-static const uint8_t kSeqScanCapFind[] =
-{
-    0x84, 0xC0, 0x0F, 0x84, 0x38, 0x01, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x08, 0x48, 0x89, 0xC7, 0xFF, 0x91, 0x48, 0x08, 0x00, 0x00, 0x41, 0x89, 0xC6
-};
-// find mask: everything but the call displacement; replace mask: the bytes that change
-static const uint8_t kSeqCapFindMask[] =
-{
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
-};
-static const uint8_t kSeqCapReplaceMask[] =
-{
-    0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00
-};
-// Tahoe initCoreStack enables BT Spec sets when extended advertising is active.
-// Keep the +0x9c0 query native. For +0x918 and +0x9a8, bypass the chipset branch
-// and return supported, then let bluetoothd apply its DisableExtAdvertising and DisableExtScans preferences.
-static const uint8_t kTahoeExtAdvFind[] =
-{
-    0x84, 0xC0, 0x0F, 0x84, 0x38, 0x01, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x08, 0x48, 0x89, 0xC7, 0xFF, 0x91, 0x18, 0x09, 0x00, 0x00, 0x41, 0x89, 0xC6
-};
-static const uint8_t kTahoeExtScanFind[] =
-{
-    0x84, 0xC0, 0x0F, 0x84, 0x38, 0x01, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x08, 0x48, 0x89, 0xC7, 0xFF, 0x91, 0xA8, 0x09, 0x00, 0x00, 0x41, 0x89, 0xC6
-};
-// cmp dword [rax+0x2f8], 3; ja +0x23; xor edi, edi; call ... -> the xor and the call become nops
-static const uint8_t kSeqAddrFind[] =
-{
-    0x83, 0xB8, 0xF8, 0x02, 0x00, 0x00, 0x03, 0x77, 0x23, 0x31, 0xFF, 0xE8, 0x00, 0x00, 0x00, 0x00
-};
-static const uint8_t kSeqAddrReplace[] =
-{
-    0x83, 0xB8, 0xF8, 0x02, 0x00, 0x00, 0x03, 0x77, 0x23, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
-};
-static const uint8_t kSeqAddrFindMask[] =
-{
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00
-};
-static const uint8_t kSeqAddrReplaceMask[] =
-{
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
-};
-// The set-address resend (kAdvSetAddrResend above) with its struct offset and jump displacement left open: the
-// shape is the compiler's, the offset is the bluetoothd build's. Not seen in a Sequoia bluetoothd yet.
-static const uint8_t kSeqResendFind[] =
-{
-    0x8B, 0x54, 0x3A, 0x03, 0x33, 0x94, 0x08, 0x00, 0x00, 0x00, 0x00,
-    0x44, 0x09, 0xC2, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00
-};
-static const uint8_t kSeqResendReplace[] =
-{
-    0x8B, 0x54, 0x3A, 0x03, 0x33, 0x94, 0x08, 0x00, 0x00, 0x00, 0x00,
-    0x44, 0x09, 0xC2, 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00
-};
-static const uint8_t kSeqResendFindMask[] =
-{
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF,
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00
-};
-static const uint8_t kSeqResendReplaceMask[] =
-{
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
-};
-
-// macOS 14 Sonoma (14.8.9, 23J631): the same four sites as Sequoia and Tahoe, from the BTLEAdvFixup table of
-// Kaixi2004/AirportIntel (GPL-3.0; its provenance is to be settled before release), which read them from Apple's
-// installer and matched them by the same log strings. The capability queries are vtable slots 0x700 and 0x770, the
-// chipset field is at 0x2c4, the failed check's je is 0x134 and the "ja" jumps 0x23. The call displacements are not compared,
-// except in the first extended create connection site, which has too little around it to be specific without them: it
-// matches 14.8.9 only. Checked against bluetoothd 14.6.1 (23G93), read from Apple's IPSW: the first three sites match once
-// each, the extended create connection site has its own entry below. Each applied site logs "(Sonoma)".
-static const uint8_t kSonAdvCapFind[] =
-{
-    0x84, 0xC0, 0x0F, 0x84, 0x34, 0x01, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x08, 0x48, 0x89, 0xC7, 0xFF, 0x91, 0x00, 0x07, 0x00, 0x00, 0x41, 0x89, 0xC6
-};
-static const uint8_t kSonAdvCapReplace[] =
-{
-    0x84, 0xC0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xE8, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x08, 0x48, 0x89, 0xC7, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x90, 0x41, 0x89, 0xC6
-};
-static const uint8_t kSonScanCapFind[] =
-{
-    0x84, 0xC0, 0x0F, 0x84, 0x34, 0x01, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x08, 0x48, 0x89, 0xC7, 0xFF, 0x91, 0x70, 0x07, 0x00, 0x00, 0x41, 0x89, 0xC6
-};
-static const uint8_t kSonScanCapReplace[] =
-{
-    0x84, 0xC0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xE8, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x08, 0x48, 0x89, 0xC7, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x90, 0x41, 0x89, 0xC6
-};
-static const uint8_t kSonAddrFind[] =
-{
-    0x83, 0xB8, 0xC4, 0x02, 0x00, 0x00, 0x03, 0x77, 0x23, 0x31, 0xFF, 0xE8, 0x00, 0x00, 0x00, 0x00
-};
-static const uint8_t kSonAddrReplace[] =
-{
-    0x83, 0xB8, 0xC4, 0x02, 0x00, 0x00, 0x03, 0x77, 0x23, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
-};
-// movzx edi, byte [rbp-0x92]; call setter (23J631 only) -> mov edi, 1; nop; nop; call setter
-static const uint8_t kSonExtConnFind[] =
-{
-    0x0F, 0xB6, 0xBD, 0x6E, 0xFF, 0xFF, 0xFF, 0xE8, 0xC8, 0xBF, 0xD7, 0xFF
-};
-static const uint8_t kSonExtConnReplace[] =
-{
-    0xBF, 0x01, 0x00, 0x00, 0x00, 0x90, 0x90, 0xE8, 0xC8, 0xBF, 0xD7, 0xFF
-};
-static const uint8_t kSonExtConnReplaceMask[] =
-{
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00
-};
-
-// Extended create connection in 14.6.1 (23G93), where the exact bytes above do not match (the call displacement differs):
-// movzx edi, byte [rbp-X]; call setter; or r15b, bl; movzx r15d, r15b; mov edi, r15d; call. The setter is the one that
-// stores gEnableExtendedCreateConnectionCommand; the local's offset and the call displacement are open.
-static const uint8_t kSonExtConnShapeFind[] =
-{
-    0x0F, 0xB6, 0xBD, 0x00, 0xFF, 0xFF, 0xFF, 0xE8, 0x00, 0x00, 0x00, 0x00,
-    0x41, 0x08, 0xDF, 0x45, 0x0F, 0xB6, 0xFF, 0x44, 0x89, 0xFF, 0xE8
-};
-static const uint8_t kSonExtConnShapeFindMask[] =
-{
-    0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
-};
-static const uint8_t kSonExtConnShapeReplace[] =
-{
-    0xBF, 0x01, 0x00, 0x00, 0x00, 0x90, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-};
-static const uint8_t kSonExtConnShapeReplaceMask[] =
-{
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-};
-
-// macOS 27 (Golden Gate, 27.2.1 = 26B131): the same sites, found from the same log strings. The queries are vtable slots
-// 0xa30 (extended advertising sets) and 0xac0 (extended scans); BT Spec advertising sets (0xad8) stay native, as on Tahoe.
-// The failed check's je is 0x15c and 0x15f, so its displacement is open (find mask 0 in bytes 4-5). The chipset field is at
-// 0x368 and its "ja" jumps 0x3f; the extended create connection argument is a register (r13b), not a stack slot.
-static const uint8_t kGgAdvCapFind[] =
-{
-    0x84, 0xC0, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x08, 0x48, 0x89, 0xC7, 0xFF, 0x91, 0x30, 0x0A, 0x00, 0x00, 0x41, 0x89, 0xC6
-};
-static const uint8_t kGgScanCapFind[] =
-{
-    0x84, 0xC0, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x08, 0x48, 0x89, 0xC7, 0xFF, 0x91, 0xC0, 0x0A, 0x00, 0x00, 0x41, 0x89, 0xC6
-};
-static const uint8_t kGgCapFindMask[] =
-{
-    0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
-};
-// cmp dword [rax+X], 3; ja Y; xor edi, edi; call: X and Y are open, the xor and the call become nops (as kSeqAddrReplace)
-static const uint8_t kGgAddrFind[] =
-{
-    0x83, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x03, 0x77, 0x00, 0x31, 0xFF, 0xE8, 0x00, 0x00, 0x00, 0x00
-};
-static const uint8_t kGgAddrFindMask[] =
-{
-    0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00
-};
-// movzx edi, r13b; call setter; movzx edi, byte [rbp-X]; mov [rbp-Y], edi; call -> push 1; pop rdi; nop; call setter
-static const uint8_t kGgExtConnFind[] =
-{
-    0x41, 0x0F, 0xB6, 0xFD, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x0F, 0xB6, 0xBD, 0x00, 0xFF, 0xFF, 0xFF,
-    0x89, 0xBD, 0x00, 0xFF, 0xFF, 0xFF, 0xE8
-};
-static const uint8_t kGgExtConnFindMask[] =
-{
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF,
-    0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF
-};
-static const uint8_t kGgExtConnReplace[] =
-{
-    0x6A, 0x01, 0x5F, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-};
-static const uint8_t kGgExtConnReplaceMask[] =
-{
-    0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-};
-
-// Tahoe 25.4 / 25E246 command descriptor: require an unavailable capability
-// for Read Stored Link Key, using bluetoothd's existing nonfatal local fallback.
-// Activated by boot-arg -btlfxbe200key.
-static const uint8_t kBE200StoredKeyOriginal[] = {0x02, 0x00, 0x0D, 0x0C, 0x20, 0x06, 0x07, 0x00};
-static const uint8_t kBE200StoredKeyPatched[]  = {0x02, 0x00, 0x0D, 0x0C, 0xFF, 0xFF, 0x07, 0x00};
-static bool shouldPatchBE200StoredKey = false;
-
-// Filter Accept List RPA substitution for third-party controllers (-btlfxrpa).
-//
-// bluetoothd does not program the controller's resolving list on a third-party controller. It
-// resolves a peer's Resolvable Private Address (RPA) in software, replaces the address of the
-// advertising report with the peer's identity address, and later puts that identity address
-// into the controller's Filter Accept List (LE Add Device To Filter Accept List, 0x2011) before
-// LE Extended Create Connection (0x2043, Initiator_Filter_Policy 1). The peer advertises with
-// its RPA, so the controller never matches it and the connection times out (Instant Hotspot:
-// "BLE client connect timeout"; also rapportd/sharingd connections to an iPhone).
-//
-// The resolver (RpaResolve*) records every (identity, RPA) pair in a 16 slot cache of 24 bytes
-// (identity 7, RPA 7 at +8, snapshot of the RPA at the last add 7 at +16), and the add and remove
-// functions send the cached RPA to the controller (the helper) while bluetoothd's own list keeps the identity.
-// Two functions are the hand-written part: a dead logging block of the resolver (cache writer) and one
-// of the add function (lookup helper); both are reached from the patched call sites.
-// The cache sits in the zero filled tail of bluetoothd's __DATA segment, behind its last section.
-//
-// Derived from crazyhulk/BlueToolFixup-FixA2DP-BLE PR 1 (macOS 26.7.2), which carries the bytes of that one build.
-// Here they are computed for whatever bluetoothd runs (BtdRpaDerive.hpp): the five pieces are found by signature, and
-// the displacements follow from the address of the page (the Mach-O header page, seen first, gives the base) and from
-// where the zero filled tail of __DATA starts. The result is byte for byte what the per-build tables held for 25E246
-// and 25G229, whose patched code was checked in an emulator. A build whose pieces are not all there, or whose
-// bytes are not the shape the patch was written for, is left alone and the log says why.
-static bool shouldPatchRpa = false;
-
-static volatile int rpaLayoutState = 0;    // 0 none, 1 being written, 2 published
-static btd::Layout rpaLayout;
-
-static bool patchRpaFilterAcceptList(void *page, memory_object_offset_t pageOffset, const char *path) {
-    uint32_t magic;
-    memcpy(&magic, page, sizeof(magic));
-    if (magic == btd::kMachO64 && __atomic_load_n(&rpaLayoutState, __ATOMIC_ACQUIRE) == 0) {
-        btd::Layout fresh;
-        if (btd::parseHeader(static_cast<const uint8_t *>(page), PAGE_SIZE, pageOffset, &fresh) &&
-            __sync_bool_compare_and_swap(&rpaLayoutState, 0, 1)) {
-            rpaLayout = fresh;
-            __atomic_store_n(&rpaLayoutState, 2, __ATOMIC_RELEASE);
-            SYSLOG(MODULE_SHORT, "[rpa] bluetoothd layout: __TEXT %llx, cache at %llx%s", fresh.textVA, fresh.cacheVA,
-                   fresh.cacheFits ? "" : " (no room behind __DATA)");
-        }
-    }
-    btd::Layout none;
-    const btd::Layout &layout = __atomic_load_n(&rpaLayoutState, __ATOMIC_ACQUIRE) == 2 ? rpaLayout : none;
-    btd::Report report;
-    switch (btd::derivePage(static_cast<uint8_t *>(page), PAGE_SIZE, pageOffset, layout, &report)) {
-    case btd::Outcome::NothingHere:
-        break;
-    case btd::Outcome::Patched:
-        if (report.resolver)
-            SYSLOG(MODULE_SHORT, "[rpa] patched the RPA resolver of bluetoothd in %s (hook %llx, cache writer %llx)", path,
-                   report.hook, report.save);
-        if (report.filterList)
-            SYSLOG(MODULE_SHORT, "[rpa] patched Filter Accept List add/remove of bluetoothd in %s (add %llx, remove %llx, helper %llx)",
-                   path, report.add, report.remove, report.helper);
-        break;
-    case btd::Outcome::NoLayout:
-        SYSLOG(MODULE_SHORT, "[rpa] RPA code found in %s before its Mach-O header page was seen; not patched", path);
-        break;
-    case btd::Outcome::NoCacheRoom:
-        SYSLOG(MODULE_SHORT, "[rpa] RPA code found in %s, but __DATA has no room for the cache; not patched", path);
-        break;
-    case btd::Outcome::Incomplete:
-        SYSLOG(MODULE_SHORT, "[rpa] only part of the RPA code is on one page of %s; not patched", path);
-        break;
-    case btd::Outcome::Unexpected:
-        SYSLOG(MODULE_SHORT, "[rpa] RPA code in %s is not the shape the patch was written for; not patched", path);
-        break;
-    }
-    return report.resolver || report.filterList;
-}
+// Read Stored Link Key (0x0C0D) command descriptor as built on 26.4 (25E246):
+// require an unavailable capability, using bluetoothd's existing nonfatal local fallback.
+// Opt-in only, activated by boot-arg -btlfxstoredkey.
+static const uint8_t kStoredKeyOriginal[] = {0x02, 0x00, 0x0D, 0x0C, 0x20, 0x06, 0x07, 0x00};
+static const uint8_t kStoredKeyPatched[]  = {0x02, 0x00, 0x0D, 0x0C, 0xFF, 0xFF, 0x07, 0x00};
+static bool shouldPatchStoredKey = false;
 
 static bool shouldPatchBoardId = false;
 static bool shouldPatchAddress = false;
 static bool shouldPatchNvramCheck = false;
 static bool shouldPatchA2DPCheck = false;
 static bool loggedA2DPCheckMiss = false;
-// Exact extended scan setup patches from ForbiddenItlwm 4d65bff.
-static const uint8_t kTahoeDupFind[] = {
-    0x41,0xf6,0xc6,0x01, 0x75,0x0e, 0xf6,0x85,0x18,0xfe,0xff,0xff,0x01, 0x74,0x05, 0x45,0x31,0xf6, 0xeb,0x0b,
-    0x41,0xf6,0xd6, 0x41,0x80,0xe6,0x01, 0x45,0x88,0x75,0x00, 0x45,0x88,0x75,0x03 };
-static const uint8_t kTahoeDupReplace[] = {
-    0x41,0xf6,0xd6, 0x41,0x80,0xe6,0x01, 0x45,0x88,0x75,0x00, 0x41,0xc6,0x45,0x03,0x00, 0xeb,0x11,
-    0xeb,0x0b, 0x41,0xf6,0xd6, 0x41,0x80,0xe6,0x01, 0x45,0x88,0x75,0x00, 0x45,0x88,0x75,0x03 };
-static_assert(sizeof(kTahoeDupFind) == sizeof(kTahoeDupReplace), "scan filter patch size");
-static const uint8_t kSequoiaDupFind[] = {
-    0xf6,0x85,0x00,0xfe,0xff,0xff,0x01,0x75,0x0d,0xf6,0x85,0x28,0xfe,0xff,0xff,0x01,
-    0x74,0x04,0x31,0xc0,0xeb,0x0b,0x8b,0x85,0xf8,0xfd,0xff,0xff,0x34,0x01,0x41,0x88,
-    0x07,0x41,0x88,0x47,0x03 };
-static const uint8_t kSequoiaDupReplace[] = {
-    0x8b,0x85,0xf8,0xfd,0xff,0xff,0x34,0x01,0x41,0x88,0x07,0x41,0xc6,0x47,0x03,0x00,
-    0xeb,0x13,0x31,0xc0,0xeb,0x0b,0x8b,0x85,0xf8,0xfd,0xff,0xff,0x34,0x01,0x41,0x88,
-    0x07,0x41,0x88,0x47,0x03 };
-static_assert(sizeof(kSequoiaDupFind) == sizeof(kSequoiaDupReplace), "scan filter patch size");
-static const uint8_t kSonomaDupFind[] = {
-    0x80,0xbd,0x04,0xfe,0xff,0xff,0x00,0x75,0x0d,0x80,0xbd,0x10,0xfe,0xff,0xff,0x00,
-    0x74,0x04,0x31,0xc0,0xeb,0x0a,0x8b,0x85,0x04,0xfe,0xff,0xff,0x34,0x01,0x88,0x03,
-    0x88,0x43,0x03 };
-static const uint8_t kSonomaDupReplace[] = {
-    0x8b,0x85,0x04,0xfe,0xff,0xff,0x34,0x01,0x88,0x03,0xc6,0x43,0x03,0x00,0xeb,0x13,
-    0x74,0x04,0x31,0xc0,0xeb,0x0a,0x8b,0x85,0x04,0xfe,0xff,0xff,0x34,0x01,0x88,0x03,
-    0x88,0x43,0x03 };
-static_assert(sizeof(kSonomaDupFind) == sizeof(kSonomaDupReplace), "scan filter patch size");
 
 static bool shouldPatchSpecAdvSets = false;
 static bool shouldPatchScanDuplicates = false;
 static bool shouldPatchAdvAddresses = false;
+static bool shouldPatchSpatialAudio = false;
+static bool shouldPatchLocalKeys = false;
+static bool shouldPatchIrkList = false;
+
+// Build-dependent sites (IRK wrapper jumps, VSC port/chip patches, string-anchored
+// advCap vtable queries, string-anchored localKeys calls, and al-family scan dedupe)
+// are derived from on-disk /usr/sbin/bluetoothd at load time (BtdRuntime.hpp);
+// constant-shape sites use zero-maintenance static masked tables (BtdSiteTable.hpp).
+static btd::runtime::Layout btdRuntime;
+static bool btdRuntimeReady = false;
 
 static mach_vm_address_t orig_device_request {};
 static IOLock *advAddressLock = nullptr;
@@ -685,6 +210,40 @@ static uint32_t advAddressReassertCount = 0;
 static uint32_t advAddressFailureCount = 0;
 static bool advAddressHookLogged = false;
 static constexpr uint32_t kAdvAddressTimeoutMs = 1000;
+
+static mach_vm_address_t orig_pipe_io {};
+static mach_vm_address_t orig_init_pipe {};
+static mach_vm_address_t orig_init_pipe_config {};
+static void *irkInterruptPipe = nullptr;
+static IOSimpleLock *irkLock = nullptr;
+static constexpr uint8_t kIrkMarkerQueueCap = 16;
+static constexpr uint64_t kIrkMarkerExpiryNs = 2000000000ULL;
+static uint8_t irkMarkerQueue[kIrkMarkerQueueCap] {};
+static uint8_t irkMarkerHead = 0;
+static uint8_t irkMarkerCount = 0;
+static uint64_t irkMarkerSinceNs = 0;
+static bool irkResolutionOn = false;
+static int32_t irkLastAddStatus = -1;
+static int32_t irkLastResolutionStatus = -1;
+static uint32_t localKeysPageCount = 0;
+static uint32_t irkPatchPageCount = 0;
+static uint32_t irkAdds = 0;
+static uint32_t irkRemoves = 0;
+static uint32_t irkClears = 0;
+static uint32_t irkUnknown = 0;
+static uint32_t irkSendFailures = 0;
+static uint32_t irkResolutionSent = 0;
+static uint32_t irkMarkers = 0;
+static uint32_t irkMarkersRewritten = 0;
+static uint32_t irkMarkersExpired = 0;
+static uint32_t irkEventPipes = 0;
+static uint32_t irkEventMaskFixed = 0;
+
+static uint64_t nowNanoseconds() {
+    uint64_t now = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+    return now;
+}
 
 static constexpr size_t kBoardIdSize = sizeof("Mac-F60DEB81FF30ACF6");
 static constexpr size_t kBoardIdSizeLegacy = sizeof("Mac-F22586C8");
@@ -841,22 +400,30 @@ static inline bool searchAndPatchWithMask(const void *haystack, size_t haystackS
     return searchAndPatchWithMask(haystack, haystackSize, path, needle, findSize * sizeof(T), findMask, findMaskSize * sizeof(T), patch, replaceSize * sizeof(T), patchMask, replaceMaskSize * sizeof(T));
 }
 
-
-
-
-static bool searchAndPatchNamedWithMask(const void *haystack, size_t haystackSize, const char *path, const char *name, const void *needle, size_t findSize, const void *findMask, size_t findMaskSize, const void *patch, size_t replaceSize, const void *patchMask, size_t replaceMaskSize) {
-    if (!KernelPatcher::findAndReplaceWithMask(const_cast<void *>(haystack), haystackSize, needle, findSize, findMask, findMaskSize, patch, replaceSize, patchMask, replaceMaskSize))
+static bool applyDerivedSite(const btd::runtime::Site &site, void *data, const char *tag, const char *path) {
+    if (!KernelPatcher::findAndReplace(data, PAGE_SIZE, site.find, site.size, site.replace, site.size))
         return false;
-
-    SYSLOG(MODULE_SHORT, "[a2dpcheck] patched %s in %s", name, path);
+    SYSLOG(MODULE_SHORT, "[%s] patched %s in %s", tag, site.name, path);
     return true;
 }
 
-template <size_t findSize, size_t findMaskSize, size_t replaceSize, size_t replaceMaskSize, typename T>
-static bool searchAndPatchNamedWithMask(const void *haystack, size_t haystackSize, const char *path, const char *name, const T (&needle)[findSize], const T (&findMask)[findMaskSize], const T (&patch)[replaceSize], const T (&patchMask)[replaceMaskSize]) {
-    return searchAndPatchNamedWithMask(haystack, haystackSize, path, name, needle, findSize * sizeof(T), findMask, findMaskSize * sizeof(T), patch, replaceSize * sizeof(T), patchMask, replaceMaskSize * sizeof(T));
+template <size_t N>
+static bool applyMaskedGroup(const btd::sites::MaskedPatch (&patches)[N], void *data, const char *tag, const char *path) {
+    bool hit = false;
+    for (size_t i = 0; i < N; ++i) {
+        const auto &p = patches[i];
+        const bool ok = (p.findMask || p.replaceMask)
+            ? KernelPatcher::findAndReplaceWithMask(data, PAGE_SIZE, p.find, p.size,
+                p.findMask, p.findMask ? p.size : 0, p.replace, p.size,
+                p.replaceMask, p.replaceMask ? p.size : 0)
+            : KernelPatcher::findAndReplace(data, PAGE_SIZE, p.find, p.size, p.replace, p.size);
+        if (ok) {
+            SYSLOG(MODULE_SHORT, "[%s] patched %s in %s", tag, p.name, path);
+            hit = true;
+        }
+    }
+    return hit;
 }
-
 
 static bool isIntelBluetoothController(void *object)
 {
@@ -868,6 +435,24 @@ static bool isIntelBluetoothController(void *object)
         return name->isEqualTo("Bluetooth USB Host Controller");
     auto *deviceClass = OSDynamicCast(OSNumber, entry->getProperty("bDeviceClass"));
     return deviceClass && deviceClass->unsigned32BitValue() == 0xe0;
+}
+
+static void setRootProperty32(const char *key, uint32_t value)
+{
+    if (auto *root = IORegistryEntry::getRegistryRoot())
+        root->setProperty(key, value, 32);
+}
+
+static uint32_t bumpCounter32(uint32_t &counter)
+{
+    return __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
+}
+
+static bool routeAlreadyShortJumped(mach_vm_address_t address)
+{
+    if (!address)
+        return false;
+    return *reinterpret_cast<const uint8_t *>(address) == 0xe9;
 }
 
 static void publishAdvAddressCounters()
@@ -912,13 +497,144 @@ static IOReturn sendAdvHciCommand(void *that, IOService *provider,
     return result;
 }
 
+struct IrkMarkerCompletion {
+    IOUSBHostCompletion original;
+    IOBufferMemoryDescriptor *buffer;
+    IOUSBHostCompletion wrapped;
+    uint32_t originalLength;
+};
+
+static void irkMarkerDone(void *owner, void *, IOReturn status, uint32_t bytesTransferred)
+{
+    auto *ctx = static_cast<IrkMarkerCompletion *>(owner);
+    IOUSBHostCompletion original = ctx->original;
+    const uint32_t reported = status == kIOReturnSuccess ? ctx->originalLength : bytesTransferred;
+    if (ctx->buffer) {
+        ctx->buffer->complete(kIODirectionOut);
+        ctx->buffer->release();
+    }
+    IOFree(ctx, sizeof(*ctx));
+    if (original.action)
+        original.action(original.owner, original.parameter, status, reported);
+}
+
+static IOReturn sendIrkTranslation(void *that, IOService *provider,
+    StandardUSB::DeviceRequest &request, unsigned int &length,
+    IOUSBHostCompletion *completion, uint32_t timeout,
+    const uint8_t *hci, size_t hciLength)
+{
+    const btd::irk::Translation t = btd::irk::translateCommand(hci, hciLength);
+    uint8_t status = 0x11;
+    if (t.length) {
+        const IOReturn sent = sendAdvHciCommand(that, provider, request, t.command, t.length, timeout);
+        status = sent == kIOReturnSuccess ? 0x00 : 0x1f;
+        if (sent != kIOReturnSuccess)
+            setRootProperty32("BlueToolIrkSendFailures", bumpCounter32(irkSendFailures));
+        else if (t.kind == btd::irk::kKindAdd)
+            setRootProperty32("BlueToolIrkAdds", bumpCounter32(irkAdds));
+        else if (t.kind == btd::irk::kKindRemove)
+            setRootProperty32("BlueToolIrkRemoves", bumpCounter32(irkRemoves));
+        else
+            setRootProperty32("BlueToolIrkClears", bumpCounter32(irkClears));
+
+        if (sent == kIOReturnSuccess && t.kind == btd::irk::kKindAdd &&
+            !__atomic_load_n(&irkResolutionOn, __ATOMIC_RELAXED)) {
+            static const uint8_t enable[4] = {
+                uint8_t(btd::irk::kOpResolutionEnable & 0xff),
+                uint8_t(btd::irk::kOpResolutionEnable >> 8),
+                1,
+                1
+            };
+            if (sendAdvHciCommand(that, provider, request, enable, sizeof(enable), timeout) == kIOReturnSuccess) {
+                __atomic_store_n(&irkResolutionOn, true, __ATOMIC_RELAXED);
+                setRootProperty32("BlueToolIrkResolutionSent", bumpCounter32(irkResolutionSent));
+            } else {
+                setRootProperty32("BlueToolIrkSendFailures", bumpCounter32(irkSendFailures));
+            }
+        }
+    } else {
+        setRootProperty32("BlueToolIrkUnknown", bumpCounter32(irkUnknown));
+    }
+
+    auto *markerBuf = IOBufferMemoryDescriptor::withBytes(
+        btd::irk::kMarkerCommand, sizeof(btd::irk::kMarkerCommand), kIODirectionOut);
+    const bool prepared = markerBuf && markerBuf->prepare(kIODirectionOut) == kIOReturnSuccess;
+    IrkMarkerCompletion *ctx = (prepared && completion) ?
+        static_cast<IrkMarkerCompletion *>(IOMalloc(sizeof(IrkMarkerCompletion))) : nullptr;
+    if (!prepared || (completion && !ctx)) {
+        if (prepared)
+            markerBuf->complete(kIODirectionOut);
+        if (markerBuf)
+            markerBuf->release();
+        setRootProperty32("BlueToolIrkSendFailures", bumpCounter32(irkSendFailures));
+        return kIOReturnNoMemory;
+    }
+
+    bool queued = false;
+    if (irkLock) {
+        IOSimpleLockLock(irkLock);
+        if (irkMarkerCount < kIrkMarkerQueueCap) {
+            if (!irkMarkerCount)
+                irkMarkerSinceNs = nowNanoseconds();
+            irkMarkerQueue[(irkMarkerHead + irkMarkerCount) % kIrkMarkerQueueCap] = status;
+            ++irkMarkerCount;
+            queued = true;
+        }
+        IOSimpleLockUnlock(irkLock);
+    }
+    if (!queued) {
+        markerBuf->complete(kIODirectionOut);
+        markerBuf->release();
+        if (ctx)
+            IOFree(ctx, sizeof(*ctx));
+        setRootProperty32("BlueToolIrkSendFailures", bumpCounter32(irkSendFailures));
+        return kIOReturnNoResources;
+    }
+
+    StandardUSB::DeviceRequest markerRequest = request;
+    markerRequest.wLength = sizeof(btd::irk::kMarkerCommand);
+    unsigned int markerLength = sizeof(btd::irk::kMarkerCommand);
+    IOUSBHostCompletion *markerCompletion = nullptr;
+    if (completion) {
+        ctx->original = *completion;
+        ctx->buffer = markerBuf;
+        ctx->originalLength = uint32_t(hciLength);
+        ctx->wrapped = {ctx, irkMarkerDone, nullptr};
+        markerCompletion = &ctx->wrapped;
+    }
+
+    setRootProperty32("BlueToolIrkMarkers", bumpCounter32(irkMarkers));
+    const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(
+        that, provider, markerRequest, nullptr, markerBuf, markerLength, markerCompletion, timeout);
+    if (!completion) {
+        markerBuf->complete(kIODirectionOut);
+        markerBuf->release();
+    } else if (result != kIOReturnSuccess) {
+        markerBuf->complete(kIODirectionOut);
+        markerBuf->release();
+        IOFree(ctx, sizeof(*ctx));
+    }
+    if (result != kIOReturnSuccess && irkLock) {
+        IOSimpleLockLock(irkLock);
+        if (irkMarkerCount) {
+            --irkMarkerCount;
+            if (!irkMarkerCount)
+                irkMarkerSinceNs = 0;
+        }
+        IOSimpleLockUnlock(irkLock);
+    }
+    if (result == kIOReturnSuccess && !completion)
+        length = uint32_t(hciLength);
+    return result;
+}
+
 static IOReturn patched_device_request(void *that, IOService *provider,
     StandardUSB::DeviceRequest &request, void *data, IOMemoryDescriptor *descriptor,
     unsigned int &length, IOUSBHostCompletion *completion, uint32_t timeout)
 {
     uint8_t command[3 + UINT8_MAX] = {};
     size_t commandLength = 0;
-    if (advAddressLock &&
+    if ((advAddressLock || shouldPatchIrkList) &&
         (request.bmRequestType == 0x20 || request.bmRequestType == 0x21) &&
         isIntelBluetoothController(that)) {
         if (data) {
@@ -932,14 +648,40 @@ static IOReturn patched_device_request(void *that, IOService *provider,
         }
     }
 
+    if (shouldPatchIrkList && commandLength >= 3) {
+        const uint16_t op = btd::irk::hciOpcode(command, commandLength);
+        if (op == btd::irk::kOpHciReset) {
+            __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
+            if (irkLock) {
+                IOSimpleLockLock(irkLock);
+                irkMarkerHead = 0;
+                irkMarkerCount = 0;
+                irkMarkerSinceNs = 0;
+                IOSimpleLockUnlock(irkLock);
+            }
+        } else if (op == btd::irk::kOpVendorLeMeta) {
+            return sendIrkTranslation(that, provider, request, length, completion, timeout,
+                command, commandLength);
+        }
+    }
+
     btd::adv::Action action = {};
-    if (commandLength >= 3) {
+    if (commandLength >= 3 && advAddressLock) {
         IOLockLock(advAddressLock);
         if (advAddressOwner != that) {
             advAddressState = btd::adv::State{};
             advAddressOwner = that;
+            if (irkLock) {
+                __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
+                IOSimpleLockLock(irkLock);
+                irkMarkerHead = 0;
+                irkMarkerCount = 0;
+                irkMarkerSinceNs = 0;
+                IOSimpleLockUnlock(irkLock);
+            }
         }
-        action = btd::adv::observe(advAddressState, command, commandLength);
+        if (shouldPatchAdvAddresses)
+            action = btd::adv::observe(advAddressState, command, commandLength);
         IOLockUnlock(advAddressLock);
     }
 
@@ -969,6 +711,21 @@ static IOReturn patched_device_request(void *that, IOService *provider,
     const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(
         that, provider, request, data, descriptor, length, completion, timeout);
 
+    if (shouldPatchIrkList && result == kIOReturnSuccess && commandLength >= 11 &&
+        btd::irk::hciOpcode(command, commandLength) == btd::irk::kOpLeEventMask &&
+        (command[4] & 0x02) == 0) {
+        // Bit 9 (byte 1 bit 1 = 0x02): LE Enhanced Connection Complete, required for
+        // resolved Peer_Address_Type 0x02/0x03 events when hardware resolving list is active.
+        uint8_t maskCmd[11];
+        lilu_os_memcpy(maskCmd, command, sizeof(maskCmd));
+        maskCmd[4] |= 0x02;
+        if (sendAdvHciCommand(that, provider, request, maskCmd, sizeof(maskCmd), timeout) == kIOReturnSuccess) {
+            setRootProperty32("BlueToolIrkEventMaskFixed", bumpCounter32(irkEventMaskFixed));
+        } else {
+            setRootProperty32("BlueToolIrkSendFailures", bumpCounter32(irkSendFailures));
+        }
+    }
+
     if (action.sendAfter) {
         const IOReturn addressResult = result == kIOReturnSuccess ?
             sendAdvHciCommand(that, provider, request, action.after,
@@ -992,6 +749,137 @@ static IOReturn patched_device_request(void *that, IOService *provider,
     return result;
 }
 
+static void captureInterruptPipe(void *that, const void *descriptor, IOUSBHostDevice *device)
+{
+    if (!descriptor || !device || !isIntelBluetoothController(device))
+        return;
+    // Parse 7-byte USB EndpointDescriptor directly so we avoid StandardUSB::getEndpoint* exports.
+    const auto *bytes = static_cast<const uint8_t *>(descriptor);
+    if ((bytes[2] & 0x80) && (bytes[3] & 0x03) == 0x03) {
+        __atomic_store_n(&irkInterruptPipe, that, __ATOMIC_RELAXED);
+        setRootProperty32("BlueToolIrkEventPipes", bumpCounter32(irkEventPipes));
+    }
+}
+
+static bool patched_init_pipe(void *that, const void *descriptor, const void *companion, void *controller,
+    IOUSBHostDevice *device, void *interface, unsigned char a7, unsigned short a8)
+{
+    const bool result = FunctionCast(patched_init_pipe, orig_init_pipe)(
+        that, descriptor, companion, controller, device, interface, a7, a8);
+    if (result)
+        captureInterruptPipe(that, descriptor, device);
+    return result;
+}
+
+static bool patched_init_pipe_config(void *that, const void *descriptor, const void *config, void *controller,
+    IOUSBHostDevice *device, void *interface, unsigned char a7, unsigned short a8)
+{
+    const bool result = FunctionCast(patched_init_pipe_config, orig_init_pipe_config)(
+        that, descriptor, config, controller, device, interface, a7, a8);
+    if (result)
+        captureInterruptPipe(that, descriptor, device);
+    return result;
+}
+
+struct DelayedIrkCompletion {
+    IOUSBHostCompletion original;
+    IOMemoryDescriptor *buffer;
+    IOUSBHostCompletion wrapped;
+};
+
+static void rewriteIrkCompletion(void *owner, void *parameter, IOReturn status, uint32_t bytesTransferred)
+{
+    auto *delayed = static_cast<DelayedIrkCompletion *>(owner);
+    IOMemoryDescriptor *buffer = delayed->buffer;
+    if (status == kIOReturnSuccess && buffer && irkLock && bytesTransferred >= 6 &&
+        buffer->getLength() >= 6 && buffer->prepare(kIODirectionInOut) == kIOReturnSuccess) {
+        uint8_t event[32] = {};
+        const size_t size = min(size_t(bytesTransferred), sizeof(event));
+        buffer->readBytes(0, event, size);
+
+        IOSimpleLockLock(irkLock);
+        size_t rewritten = size;
+        bool irkRewrote = false;
+        int irkAdd = -1;
+        int irkRes = -1;
+        if (irkMarkerCount) {
+            const uint8_t markerStatus = irkMarkerQueue[irkMarkerHead];
+            rewritten = btd::irk::rewriteMarkerEvent(event, size, markerStatus, &irkRewrote);
+            if (irkRewrote) {
+                irkMarkerHead = uint8_t((irkMarkerHead + 1) % kIrkMarkerQueueCap);
+                --irkMarkerCount;
+                irkMarkerSinceNs = irkMarkerCount ? nowNanoseconds() : 0;
+            }
+        }
+        if (!irkRewrote) {
+            irkAdd = btd::irk::completionStatus(event, size, btd::irk::kOpResolvingAdd);
+            irkRes = btd::irk::completionStatus(event, size, btd::irk::kOpResolutionEnable);
+            if (irkRes > 0)
+                __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
+        }
+        IOSimpleLockUnlock(irkLock);
+
+        if (irkRewrote) {
+            setRootProperty32("BlueToolIrkMarkersRewritten", bumpCounter32(irkMarkersRewritten));
+            if (buffer->writeBytes(0, event, rewritten) == rewritten)
+                bytesTransferred = uint32_t(rewritten);
+        }
+        if (irkAdd >= 0) {
+            __atomic_store_n(&irkLastAddStatus, irkAdd, __ATOMIC_RELAXED);
+            setRootProperty32("BlueToolIrkLastAddStatus", uint32_t(irkAdd));
+        }
+        if (irkRes >= 0) {
+            __atomic_store_n(&irkLastResolutionStatus, irkRes, __ATOMIC_RELAXED);
+            setRootProperty32("BlueToolIrkResolutionStatus", uint32_t(irkRes));
+        }
+        buffer->complete(kIODirectionInOut);
+    }
+
+    const IOUSBHostCompletion original = delayed->original;
+    IOFree(delayed, sizeof(*delayed));
+    if (original.action)
+        original.action(original.owner, parameter, status, bytesTransferred);
+}
+
+static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint32_t bytesTransferred,
+    IOUSBHostCompletion *completion, uint32_t completionTimeoutMs)
+{
+    bool wrap = false;
+    if (shouldPatchIrkList && completion && dataBuffer && irkLock &&
+        that == __atomic_load_n(&irkInterruptPipe, __ATOMIC_RELAXED)) {
+        const uint64_t now = nowNanoseconds();
+        bool irkExpired = false;
+        IOSimpleLockLock(irkLock);
+        if (irkMarkerCount && now - irkMarkerSinceNs > kIrkMarkerExpiryNs) {
+            irkMarkerHead = 0;
+            irkMarkerCount = 0;
+            irkMarkerSinceNs = 0;
+            irkExpired = true;
+        }
+        if (dataBuffer->getLength() >= 6)
+            wrap = true;
+        IOSimpleLockUnlock(irkLock);
+        if (irkExpired)
+            setRootProperty32("BlueToolIrkMarkersExpired", bumpCounter32(irkMarkersExpired));
+    }
+    if (wrap) {
+        auto *delayed = static_cast<DelayedIrkCompletion *>(IOMalloc(sizeof(DelayedIrkCompletion)));
+        if (delayed) {
+            delayed->original = *completion;
+            delayed->buffer = dataBuffer;
+            delayed->wrapped = *completion;
+            delayed->wrapped.action = rewriteIrkCompletion;
+            delayed->wrapped.owner = delayed;
+            const IOReturn result = FunctionCast(patched_pipe_io, orig_pipe_io)(
+                that, dataBuffer, bytesTransferred, &delayed->wrapped, completionTimeoutMs);
+            if (result != kIOReturnSuccess)
+                IOFree(delayed, sizeof(*delayed));
+            return result;
+        }
+    }
+    return FunctionCast(patched_pipe_io, orig_pipe_io)(
+        that, dataBuffer, bytesTransferred, completion, completionTimeoutMs);
+}
 
 #pragma mark - Patched functions
 
@@ -1010,10 +898,10 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
         }
         else if (strcmp(path + dirLength, "bluetoothd") == 0) {
             bool patched = false;
-            if (shouldPatchBE200StoredKey && KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE,
-                kBE200StoredKeyOriginal, sizeof(kBE200StoredKeyOriginal), kBE200StoredKeyPatched, sizeof(kBE200StoredKeyPatched))) {
+            if (shouldPatchStoredKey && KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE,
+                kStoredKeyOriginal, sizeof(kStoredKeyOriginal), kStoredKeyPatched, sizeof(kStoredKeyPatched))) {
                 patched = true;
-                SYSLOG(MODULE_SHORT, "BE200 stored-key descriptor patched for native unsupported-command fallback");
+                SYSLOG(MODULE_SHORT, "stored-key descriptor patched for native unsupported-command fallback");
             }
             patched |= searchAndPatch(data, PAGE_SIZE, path, kVendorCheckOriginal, kVendorCheckPatched);
             patched |= searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal, kBadChipsetCheckPatched);
@@ -1028,132 +916,56 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
             if (shouldPatchAddress)
                 patched |= searchAndPatchWithMask(data, PAGE_SIZE, path, kSkipAddressCheckOriginal, kSkipAddressCheckMask, kSkipAddressCheckPatched, kSkipAddressCheckMask);
             if (shouldPatchScanDuplicates) {
-                static const struct {
-                    KernelVersion kernel;
-                    const uint8_t *find, *replace;
-                    size_t size;
-                } scanFilters[] = {
-                    {KernelVersion::Tahoe, kTahoeDupFind, kTahoeDupReplace, sizeof(kTahoeDupFind)},
-                    {KernelVersion::Sequoia, kSequoiaDupFind, kSequoiaDupReplace, sizeof(kSequoiaDupFind)},
-                    {KernelVersion::Sonoma, kSonomaDupFind, kSonomaDupReplace, sizeof(kSonomaDupFind)}
-                };
-                for (const auto &filter : scanFilters) {
-                    if (getKernelVersion() != filter.kernel)
-                        continue;
-                    if (KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE,
-                            filter.find, filter.size, filter.replace, filter.size)) {
-                        SYSLOG(MODULE_SHORT, "[scan] disabled extended scan duplicate filtering in %s", path);
-                        patched = true;
-                    }
-                    break;
+                bool dedupPatched = applyMaskedGroup(btd::sites::kScanDedupe, const_cast<void *>(data), "scan", path);
+                if (btdRuntimeReady && btdRuntime.hasDedupeAl)
+                    dedupPatched |= applyDerivedSite(btdRuntime.dedupeAl, const_cast<void *>(data), "scan", path);
+                if (dedupPatched) {
+                    SYSLOG(MODULE_SHORT, "[scan] disabled extended scan duplicate filtering in %s", path);
+                    patched = true;
                 }
             }
             if (shouldPatchA2DPCheck) {
-                bool a2dpPatched = false;
-                // macOS 14.x/15.x/26.x (Sonoma/Sequoia/Tahoe) pattern
-                if (getKernelVersion() >= KernelVersion::Sonoma) {
-                    a2dpPatched = searchAndPatchNamedWithMask(data, PAGE_SIZE, path, "fast-connect A2DP BT-clock gate (macOS 14+)", kFastConnectA2DPGateOriginal14_0, kFastConnectA2DPGateMask14_0, kFastConnectA2DPGatePatched14_0, kFastConnectA2DPGateMask14_0);
-                }
-                // macOS 12.x/13.x (Monterey/Ventura) pattern
-                else if (getKernelVersion() >= KernelVersion::Monterey) {
-                    a2dpPatched = searchAndPatchNamedWithMask(data, PAGE_SIZE, path, "fast-connect A2DP BT-clock gate (macOS 12/13)", kFastConnectA2DPGateOriginal12_0, kFastConnectA2DPGateMask12_0, kFastConnectA2DPGatePatched12_0, kFastConnectA2DPGateMask12_0);
-                }
-
+                const bool a2dpPatched = applyMaskedGroup(btd::sites::kA2dpFastConnect, const_cast<void *>(data), "a2dpcheck", path);
                 patched |= a2dpPatched;
                 if (!a2dpPatched && !loggedA2DPCheckMiss) {
                     loggedA2DPCheckMiss = true;
                     SYSLOG(MODULE_SHORT, "[a2dpcheck] enabled for bluetoothd, but no known FastConnect Gate pattern was seen yet");
                 }
             }
-            if (shouldPatchSpecAdvSets &&
-                KernelPatcher::findAndReplaceWithMask(const_cast<void *>(data), PAGE_SIZE, kLeEventMaskOriginal26, sizeof(kLeEventMaskOriginal26), kLeEventMaskMask26, sizeof(kLeEventMaskMask26), kLeEventMaskPatched26, sizeof(kLeEventMaskPatched26), kLeEventMaskMask26, sizeof(kLeEventMaskMask26))) {
-                patched = true;
-                SYSLOG(MODULE_SHORT, "[advsets] patched LE event mask in %s", path);
-            }
-            if (shouldPatchSpecAdvSets &&
-                KernelPatcher::findAndReplaceWithMask(const_cast<void *>(data), PAGE_SIZE, kAdvSetAddrOriginal26, sizeof(kAdvSetAddrOriginal26), kAdvSetAddrMask26, sizeof(kAdvSetAddrMask26), kAdvSetAddrPatched26, sizeof(kAdvSetAddrPatched26), kAdvSetAddrMask26, sizeof(kAdvSetAddrMask26))) {
-                patched = true;
-                SYSLOG(MODULE_SHORT, "[advsets] patched advertising set random address in %s", path);
-            }
-            if (shouldPatchSpecAdvSets &&
-                KernelPatcher::findAndReplaceWithMask(const_cast<void *>(data), PAGE_SIZE, kExtCreateConnOriginal26, sizeof(kExtCreateConnOriginal26), kExtCreateConnMask26, sizeof(kExtCreateConnMask26), kExtCreateConnPatched26, sizeof(kExtCreateConnPatched26), kExtCreateConnMask26, sizeof(kExtCreateConnMask26))) {
-                patched = true;
-                SYSLOG(MODULE_SHORT, "[advsets] patched extended create connection in %s", path);
-            }
-            if (shouldPatchSpecAdvSets &&
-                KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE, kAdvSetAddrResendOriginal26, sizeof(kAdvSetAddrResendOriginal26), kAdvSetAddrResendPatched26, sizeof(kAdvSetAddrResendPatched26))) {
-                patched = true;
-                SYSLOG(MODULE_SHORT, "[advsets] patched advertising set address resend in %s", path);
-            }
-            if (shouldPatchSpecAdvSets &&
-                KernelPatcher::findAndReplaceWithMask(const_cast<void *>(data), PAGE_SIZE, kTahoeExtAdvFind, sizeof(kTahoeExtAdvFind), kSeqCapFindMask, sizeof(kSeqCapFindMask), kExtendedCapReplace, sizeof(kExtendedCapReplace), kSeqCapReplaceMask, sizeof(kSeqCapReplaceMask))) {
-                patched = true;
-                SYSLOG(MODULE_SHORT, "[advsets] patched extended advertising sets capability in %s", path);
-            }
-            if (shouldPatchSpecAdvSets &&
-                KernelPatcher::findAndReplaceWithMask(const_cast<void *>(data), PAGE_SIZE, kTahoeExtScanFind, sizeof(kTahoeExtScanFind), kSeqCapFindMask, sizeof(kSeqCapFindMask), kExtendedCapReplace, sizeof(kExtendedCapReplace), kSeqCapReplaceMask, sizeof(kSeqCapReplaceMask))) {
-                patched = true;
-                SYSLOG(MODULE_SHORT, "[advsets] patched extended scanning capability in %s", path);
-            }
             if (shouldPatchSpecAdvSets) {
-                // The needle of a masked search is the pattern with its wildcards zeroed (Lilu compares data & mask).
-                auto site = [&](const char *tag, const char *name, const uint8_t *find, size_t size, const uint8_t *findMask,
-                                const uint8_t *replace, const uint8_t *replaceMask) {
-                    uint8_t needle[32];
-                    for (size_t i = 0; i < size; i++)
-                        needle[i] = find[i] & findMask[i];
-                    if (KernelPatcher::findAndReplaceWithMask(const_cast<void *>(data), PAGE_SIZE, needle, size, findMask, size,
-                                                              replace, size, replaceMask, size)) {
-                        patched = true;
-                        SYSLOG(MODULE_SHORT, "[advsets] patched %s in %s (%s)", name, path, tag);
-                    }
-                };
-                const KernelVersion kernel = getKernelVersion();
-                if (kernel == KernelVersion::Sequoia) {
-                    site("Sequoia", "extended advertising sets capability", kSeqAdvCapFind, sizeof(kSeqAdvCapFind), kSeqCapFindMask,
-                         kExtendedCapReplace, kSeqCapReplaceMask);
-                    site("Sequoia", "extended scanning capability", kSeqScanCapFind, sizeof(kSeqScanCapFind), kSeqCapFindMask,
-                         kExtendedCapReplace, kSeqCapReplaceMask);
-                    site("Sequoia", "advertising set random address", kSeqAddrFind, sizeof(kSeqAddrFind), kSeqAddrFindMask,
-                         kSeqAddrReplace, kSeqAddrReplaceMask);
-                    site("Sequoia", "advertising set address resend", kSeqResendFind, sizeof(kSeqResendFind), kSeqResendFindMask,
-                         kSeqResendReplace, kSeqResendReplaceMask);
+                if (btdRuntimeReady) {
+                    for (size_t i = 0; i < btdRuntime.advCapCount; ++i)
+                        patched |= applyDerivedSite(btdRuntime.advCap[i], const_cast<void *>(data), "advsets", path);
                 }
-                if (kernel == KernelVersion::Sonoma) {
-                    site("Sonoma", "extended advertising sets capability", kSonAdvCapFind, sizeof(kSonAdvCapFind), kSeqCapFindMask,
-                         kSonAdvCapReplace, kSeqCapReplaceMask);
-                    site("Sonoma", "extended scanning capability", kSonScanCapFind, sizeof(kSonScanCapFind), kSeqCapFindMask,
-                         kSonScanCapReplace, kSeqCapReplaceMask);
-                    site("Sonoma", "advertising set random address", kSonAddrFind, sizeof(kSonAddrFind), kSeqAddrFindMask,
-                         kSonAddrReplace, kSeqAddrReplaceMask);
-                    // fixed displacement: an exact find, a replace mask that leaves the displacement alone
-                    static const uint8_t extConnFindMask[sizeof(kSonExtConnFind)] =
-                        { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
-                    site("Sonoma", "extended create connection", kSonExtConnFind, sizeof(kSonExtConnFind), extConnFindMask,
-                         kSonExtConnReplace, kSonExtConnReplaceMask);
-                    site("Sonoma", "extended create connection", kSonExtConnShapeFind, sizeof(kSonExtConnShapeFind),
-                         kSonExtConnShapeFindMask, kSonExtConnShapeReplace, kSonExtConnShapeReplaceMask);
-                }
-                // Lilu's enum ends at Tahoe (25); macOS 27 reports Darwin 27
-                if (kernel >= static_cast<KernelVersion>(27)) {
-                    site("macOS 27", "extended advertising sets capability", kGgAdvCapFind, sizeof(kGgAdvCapFind), kGgCapFindMask,
-                         kExtendedCapReplace, kSeqCapReplaceMask);
-                    site("macOS 27", "extended scanning capability", kGgScanCapFind, sizeof(kGgScanCapFind), kGgCapFindMask,
-                         kExtendedCapReplace, kSeqCapReplaceMask);
-                    site("macOS 27", "advertising set random address", kGgAddrFind, sizeof(kGgAddrFind), kGgAddrFindMask,
-                         kSeqAddrReplace, kSeqAddrReplaceMask);
-                    site("macOS 27", "extended create connection", kGgExtConnFind, sizeof(kGgExtConnFind), kGgExtConnFindMask,
-                         kGgExtConnReplace, kGgExtConnReplaceMask);
+                patched |= applyMaskedGroup(btd::sites::kAdvSets, const_cast<void *>(data), "advsets", path);
+            }
+            if (shouldPatchLocalKeys && btdRuntimeReady) {
+                bool pageHadKeys = false;
+                for (size_t i = 0; i < btdRuntime.localKeyCount; ++i)
+                    pageHadKeys |= applyDerivedSite(btdRuntime.localKeys[i], const_cast<void *>(data), "localkeys", path);
+                if (pageHadKeys) {
+                    patched = true;
+                    setRootProperty32("BlueToolLocalKeys", bumpCounter32(localKeysPageCount));
                 }
             }
-            if (shouldPatchRpa)
-                patched |= patchRpaFilterAcceptList(const_cast<void *>(data), page_offset, path);
+            if (shouldPatchIrkList && btdRuntimeReady) {
+                bool pageHadIrk = false;
+                for (size_t i = 0; i < btdRuntime.wrapperCount; ++i)
+                    pageHadIrk |= applyDerivedSite(btdRuntime.wrappers[i], const_cast<void *>(data), "irklist", path);
+                for (size_t i = 0; i < btdRuntime.vscCount; ++i)
+                    pageHadIrk |= applyDerivedSite(btdRuntime.vsc[i], const_cast<void *>(data), "irklist", path);
+                if (pageHadIrk) {
+                    patched = true;
+                    setRootProperty32("BlueToolIrkPatches", bumpCounter32(irkPatchPageCount));
+                }
+            }
+            if (shouldPatchSpatialAudio)
+                patched |= applyMaskedGroup(btd::sites::kSpatialAudio, const_cast<void *>(data), "spatial", path);
             if (patched)
                 rememberPatchedPage(patchedBluetoothd, vp, page_offset);
         }
     }
 }
-
 
 #pragma mark - Patches on start/stop
 
@@ -1172,43 +984,89 @@ static void pluginStart() {
         return;
 
     const bool intelAirDrop = !checkKernelArgument("-btlfxnointel");
+    const bool irkSitesAvailable = getKernelVersion() >= KernelVersion::Sonoma;
+    const bool noIrkList = checkKernelArgument("-btlfxnoirklist");
+    const bool explicitIrk = checkKernelArgument("-btleadvirklist") || checkKernelArgument("-btlfxirklist");
+
     shouldPatchAdvAddresses = !checkKernelArgument("-btlfxnoadvaddr") &&
         (intelAirDrop || checkKernelArgument("-btlfxadvaddr"));
-    if (shouldPatchAdvAddresses) {
+    shouldPatchLocalKeys = irkSitesAvailable && !checkKernelArgument("-btlfxnolocalkeys") &&
+        (intelAirDrop || checkKernelArgument("-btleadvlocalkeys") || checkKernelArgument("-btlfxlocalkeys"));
+    shouldPatchIrkList = irkSitesAvailable && !noIrkList && (explicitIrk || intelAirDrop);
+
+    if (shouldPatchIrkList)
+        irkLock = IOSimpleLockAlloc();
+    if (shouldPatchAdvAddresses || shouldPatchIrkList)
         advAddressLock = IOLockAlloc();
-        if (advAddressLock) {
-            lilu.onKextLoadForce(&usbHostInfo, 1,
-                [](void *, KernelPatcher &patcher, size_t index,
-                    mach_vm_address_t address, size_t size) {
-                if (index != usbHostInfo.loadIndex)
+
+    if ((shouldPatchAdvAddresses || shouldPatchIrkList) && advAddressLock) {
+        lilu.onKextLoadForce(&usbHostInfo, 1,
+            [](void *, KernelPatcher &patcher, size_t index,
+                mach_vm_address_t address, size_t size) {
+            if (index != usbHostInfo.loadIndex)
+                return;
+            static const char *const kUsbTargets[] = {
+                "__ZN15IOUSBHostDevice13deviceRequestEP9IOServiceRN11StandardUSB13DeviceRequestEPvP18IOMemoryDescriptorRjP19IOUSBHostCompletionj",
+                "__ZN13IOUSBHostPipe2ioEP18IOMemoryDescriptorjP19IOUSBHostCompletionj",
+                "__ZN13IOUSBHostPipe28initWithDescriptorsAndOwnersEPKN11StandardUSB18EndpointDescriptorEPKNS0_23ConfigurationDescriptorEP22AppleUSBHostControllerP15IOUSBHostDeviceP18IOUSBHostInterfaceht",
+                "__ZN13IOUSBHostPipe28initWithDescriptorsAndOwnersEPKN11StandardUSB18EndpointDescriptorEPKNS0_37SuperSpeedEndpointCompanionDescriptorEP22AppleUSBHostControllerP15IOUSBHostDeviceP18IOUSBHostInterfaceht",
+            };
+            const size_t targetCount = shouldPatchIrkList ? arrsize(kUsbTargets) : 1;
+            for (size_t i = 0; i < targetCount; ++i) {
+                const mach_vm_address_t at = patcher.solveSymbol(index, kUsbTargets[i], address, size);
+                patcher.clearError();
+                if (routeAlreadyShortJumped(at)) {
+                    SYSLOG(MODULE_SHORT, "[usb] skipping USB HCI hooks: another plugin (IntelBTPatcher?) already routes %s", kUsbTargets[i]);
+                    setRootProperty32("BlueToolAdvAddressHook", 2);
+                    if (shouldPatchIrkList)
+                        setRootProperty32("BlueToolIrkPipeHooks", 0);
                     return;
-                KernelPatcher::RouteRequest route(
-                    "__ZN15IOUSBHostDevice13deviceRequestEP9IOServiceRN11StandardUSB13DeviceRequestEPvP18IOMemoryDescriptorRjP19IOUSBHostCompletionj",
-                    patched_device_request, orig_device_request);
-                const bool routed = patcher.routeMultiple(index, &route, 1, address, size);
-                if (!routed) {
-                    SYSLOG(MODULE_SHORT, "[advaddr] failed to route USB HCI requests");
-                    patcher.clearError();
-                } else {
-                    SYSLOG(MODULE_SHORT, "[advaddr] USB HCI address hook routed");
                 }
-                if (auto *root = IORegistryEntry::getRegistryRoot())
-                    root->setProperty("BlueToolAdvAddressHook", routed ? 1 : 0, 32);
-            });
-        } else {
-            SYSLOG(MODULE_SHORT, "[advaddr] no lock for per-set LE addresses");
-        }
+            }
+            KernelPatcher::RouteRequest route(kUsbTargets[0], patched_device_request, orig_device_request);
+            const bool routed = patcher.routeMultiple(index, &route, 1, address, size);
+            if (!routed) {
+                SYSLOG(MODULE_SHORT, "[advaddr] failed to route USB HCI requests");
+                patcher.clearError();
+            } else {
+                SYSLOG(MODULE_SHORT, "[advaddr] USB HCI hook routed");
+            }
+            setRootProperty32("BlueToolAdvAddressHook", routed ? 1 : 0);
+
+            if (shouldPatchIrkList && irkLock) {
+                KernelPatcher::RouteRequest ioRoute(kUsbTargets[1], patched_pipe_io, orig_pipe_io);
+                const bool ioRouted = patcher.routeMultiple(index, &ioRoute, 1, address, size);
+                if (!ioRouted) {
+                    SYSLOG(MODULE_SHORT, "[irklist] failed to route IOUSBHostPipe::io");
+                    patcher.clearError();
+                }
+                KernelPatcher::RouteRequest configRoute(kUsbTargets[2], patched_init_pipe_config, orig_init_pipe_config);
+                const bool configRouted = patcher.routeMultiple(index, &configRoute, 1, address, size);
+                if (!configRouted)
+                    patcher.clearError();
+                KernelPatcher::RouteRequest initRoute(kUsbTargets[3], patched_init_pipe, orig_init_pipe);
+                const bool initRouted = patcher.routeMultiple(index, &initRoute, 1, address, size);
+                if (!initRouted)
+                    patcher.clearError();
+                if (!configRouted && !initRouted)
+                    SYSLOG(MODULE_SHORT, "[irklist] failed to route IOUSBHostPipe::initWithDescriptorsAndOwners");
+                const uint32_t pipeMask = (configRouted ? 1U : 0U) | (initRouted ? 2U : 0U) | (ioRouted ? 4U : 0U);
+                setRootProperty32("BlueToolIrkPipeHooks", pipeMask);
+                SYSLOG(MODULE_SHORT, "[irklist] USB pipe hooks status=%u", pipeMask);
+            }
+        });
+    } else if (shouldPatchAdvAddresses || shouldPatchIrkList) {
+        SYSLOG(MODULE_SHORT, "[usb] no lock for USB HCI hooks");
     }
 
     lilu.onPatcherLoadForce([](void *user, KernelPatcher &patcher) {
-        // The Intel AirDrop patches (advertising sets, RPA substitution, BE200 stored key) are on by default: every
-        // one of them only fires on a bluetoothd page whose bytes match, so a build that doesn't fit is left alone.
-        // -btlfxnointel turns them all off; the single -btlfx flags still work on their own with it.
+        // The Intel AirDrop patches (advertising sets, local keys, hardware IRK) are on by default:
+        // every one of them only fires on a bluetoothd page whose bytes match, so an unrecognized build is left alone.
+        // -btlfxnointel turns them all off; the single -btlfx/-btleadv flags still work on their own with it.
         const bool intelAirDrop = !checkKernelArgument("-btlfxnointel");
-        shouldPatchBE200StoredKey = getKernelVersion() == KernelVersion::Tahoe &&
-            getKernelMinorVersion() == 4 && (intelAirDrop || checkKernelArgument("-btlfxbe200key"));
-        if (shouldPatchBE200StoredKey)
-            SYSLOG(MODULE_SHORT, "BE200 stored-key compatibility experiment enabled for Darwin25.4");
+        shouldPatchStoredKey = checkKernelArgument("-btlfxstoredkey");
+        if (shouldPatchStoredKey)
+            SYSLOG(MODULE_SHORT, "stored-key fallback descriptor enabled; patches only where the 25E246 descriptor matches");
         if (getKernelVersion() >= KernelVersion::Sonoma) {
             shouldPatchBoardId = checkKernelArgument("-btlfxboardid");
         } else {
@@ -1231,13 +1089,37 @@ static void pluginStart() {
         shouldPatchSpecAdvSets = intelAirDrop || checkKernelArgument("-btlfxadvsets");
         shouldPatchScanDuplicates = shouldPatchSpecAdvSets &&
             (intelAirDrop || checkKernelArgument("-btlfxnodup"));
+        shouldPatchSpatialAudio = (intelAirDrop && !checkKernelArgument("-btlfxnospatial")) ||
+            checkKernelArgument("-btlfxspatial");
         if (shouldPatchSpecAdvSets)
             SYSLOG(MODULE_SHORT, "[advsets] extended LE advertising and scanning patches enabled");
         if (shouldPatchA2DPCheck)
             SYSLOG(MODULE_SHORT, "[a2dpcheck] bluetoothd Read Clock workaround enabled (fast-connect A2DP bypass)");
-        shouldPatchRpa = intelAirDrop || checkKernelArgument("-btlfxrpa");
-        if (shouldPatchRpa)
-            SYSLOG(MODULE_SHORT, "[rpa] Filter Accept List RPA substitution for third-party controllers enabled");
+        if (shouldPatchLocalKeys)
+            setRootProperty32("BlueToolLocalKeys", 0);
+        if (shouldPatchIrkList)
+            setRootProperty32("BlueToolIrkPatches", 0);
+        if (shouldPatchIrkList || shouldPatchSpecAdvSets || shouldPatchLocalKeys || shouldPatchScanDuplicates) {
+            size_t fileSize = 0;
+            uint8_t *file = FileIO::readFileToBuffer("/usr/sbin/bluetoothd", fileSize);
+            if (file) {
+                btdRuntimeReady = btd::runtime::derive(file, fileSize, btdRuntime,
+                    shouldPatchIrkList, shouldPatchSpecAdvSets, shouldPatchLocalKeys, shouldPatchScanDuplicates);
+                Buffer::deleter(file);
+            }
+            if (btdRuntimeReady)
+                SYSLOG(MODULE_SHORT, "[runtime] layout: wrappers=%zu vsc=%zu advCap=%zu localKeys=%zu dedupeAl=%d",
+                       btdRuntime.wrapperCount, btdRuntime.vscCount, btdRuntime.advCapCount,
+                       btdRuntime.localKeyCount, btdRuntime.hasDedupeAl);
+            else
+                SYSLOG(MODULE_SHORT, "[runtime] bluetoothd site derivation failed");
+        }
+        if (shouldPatchLocalKeys)
+            SYSLOG(MODULE_SHORT, "[localkeys] local System keychain fallback enabled for signature-matched builds");
+        if (shouldPatchIrkList)
+            SYSLOG(MODULE_SHORT, "[irklist] hardware IRK resolving list translation enabled for signature-matched builds");
+        if (shouldPatchSpatialAudio)
+            SYSLOG(MODULE_SHORT, "[spatial] macOS spatial audio & head tracking bypass enabled");
         if (getKernelVersion() >= KernelVersion::Tahoe)
             routePageinInvalidation(patcher);
         KernelPatcher::RouteRequest csRoute = KernelPatcher::RouteRequest("_cs_validate_page", patched_cs_validate_page, orig_cs_validate);
