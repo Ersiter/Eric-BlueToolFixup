@@ -84,7 +84,8 @@ inline Action observe(State &state, const uint8_t *command, size_t length)
     case kLeSetScanParameters:
         if (!state.legacyScanAddressSent) {
             state.legacyScanAddressSent = true;
-            action.sendLegacyScanAddress = true;
+            if (!state.haveFallback)
+                action.sendLegacyScanAddress = true;
         }
         break;
 
@@ -106,6 +107,7 @@ inline Action observe(State &state, const uint8_t *command, size_t length)
             for (unsigned i = 0; i < 6; ++i)
                 state.setAddress[handle][i] = command[4 + i];
             state.knownSets |= 1U << handle;
+            state.addressedSets |= 1U << handle;
             if (state.existingSets & (1U << handle))
                 state.needReassert &= ~(1U << handle);
         }
@@ -115,28 +117,13 @@ inline Action observe(State &state, const uint8_t *command, size_t length)
         if (length >= 14 && command[3] < kMaxSets) {
             const uint32_t bit = 1U << command[3];
             state.existingSets |= bit;
-            if (command[13] == 1)
+            if (command[13] == 1) {
                 state.randomSets |= bit;
-            else {
+                state.needReassert |= bit;
+            } else {
                 state.randomSets &= ~bit;
                 state.addressedSets &= ~bit;
                 state.needReassert &= ~bit;
-            }
-        }
-        if (length >= 14 && command[3] < kMaxSets && command[13] == 1 &&
-            !(state.addressedSets & (1U << command[3]))) {
-            const uint8_t handle = command[3];
-            const uint8_t *address = nullptr;
-            if (state.knownSets & (1U << handle))
-                address = state.setAddress[handle];
-            else if (state.haveFallback)
-                address = state.fallback;
-            if (address) {
-                state.addressedSets |= 1U << handle;
-                state.needReassert |= 1U << handle;
-                encodeSetAddress(action.after, handle, address);
-                action.afterLength = 10;
-                action.sendAfter = true;
             }
         }
         break;
@@ -155,6 +142,7 @@ inline Action observe(State &state, const uint8_t *command, size_t length)
                     address = state.fallback;
                 if (!address)
                     continue;
+                state.addressedSets |= 1U << handle;
                 state.needReassert &= ~(1U << handle);
                 encodeSetAddress(action.before[action.beforeCount], handle, address);
                 action.beforeHandle[action.beforeCount] = handle;

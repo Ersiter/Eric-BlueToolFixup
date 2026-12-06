@@ -1172,7 +1172,8 @@ static void pluginStart() {
         return;
 
     const bool intelAirDrop = !checkKernelArgument("-btlfxnointel");
-    shouldPatchAdvAddresses = intelAirDrop || checkKernelArgument("-btlfxadvaddr");
+    shouldPatchAdvAddresses = !checkKernelArgument("-btlfxnoadvaddr") &&
+        (intelAirDrop || checkKernelArgument("-btlfxadvaddr"));
     if (shouldPatchAdvAddresses) {
         advAddressLock = IOLockAlloc();
         if (advAddressLock) {
