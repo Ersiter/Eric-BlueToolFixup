@@ -60,7 +60,7 @@ macOS 14–27 · x86_64 · Eric-AirportItlwm 配套项目</p>
 
 ## 反馈问题
 
-复现前运行 `Collect-EricWirelessDiagnostics.command` 并选择蓝牙设备发现，注明蓝牙型号、macOS 版本与现象，含系统二进制的 ZIP 请私信发送。问题反馈至 [Issues](https://github.com/Ersiter/Eric-BlueToolFixup/issues)。
+复现前运行 `EricWirelessTool.command` 进行环境体检或采集脱敏诊断包，注明蓝牙型号、macOS 版本与现象，直接提交至 [Issues](https://github.com/Ersiter/Eric-BlueToolFixup/issues)。
 
 I/O Registry 属性 `BlueToolAdvAddressHook`、`BlueToolAdvSetAddresses`、`BlueToolAdvReassertAddresses`、`BlueToolAdvAddressFailures`、`BlueToolLocalKeys`、`BlueToolIrkPatches`、`BlueToolIrkPipeHooks`、`BlueToolIrkAdds`、`BlueToolIrkResolutionSent`、`BlueToolIrkMarkersRewritten` 和 `BlueToolIrkEventMaskFixed` 用于排查 USB HCI 钩子与 IRK 解析列表状态。
 

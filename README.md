@@ -67,7 +67,7 @@ All default Intel Bluetooth patches run automatically without per-version tables
 
 ## Reporting a problem
 
-Start `Collect-EricWirelessDiagnostics.command` before reproducing and select Bluetooth device discovery. Include your Bluetooth controller, macOS build and observed behavior; send ZIPs containing system binaries privately. Report issues in [Issues](https://github.com/Ersiter/Eric-BlueToolFixup/issues).
+Run `EricWirelessTool.command` before reproducing to run a health check or capture anonymized diagnostics. Include your Bluetooth controller, macOS build and observed behavior in [Issues](https://github.com/Ersiter/Eric-BlueToolFixup/issues).
 
 I/O Registry properties `BlueToolAdvAddressHook`, `BlueToolAdvSetAddresses`, `BlueToolAdvReassertAddresses`, `BlueToolAdvAddressFailures`, `BlueToolLocalKeys`, `BlueToolIrkPatches`, `BlueToolIrkPipeHooks`, `BlueToolIrkAdds`, `BlueToolIrkResolutionSent`, `BlueToolIrkMarkersRewritten` and `BlueToolIrkEventMaskFixed` report USB HCI hook and IRK resolving-list state.
 
