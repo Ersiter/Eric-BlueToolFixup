@@ -2,7 +2,7 @@
 
 <h1 align="center">Eric-BlueToolFixup</h1>
 <p align="center"><b>为 macOS 上的 Intel 蓝牙补全隔空投送、即时热点、A2DP 与空间音频能力</b><br>
-Sonoma 14、Sequoia 15、Tahoe 26、macOS 27 · x86_64 · Eric-AirportItlwm 配套项目</p>
+macOS 14–27 · x86_64 · Eric-AirportItlwm 配套项目</p>
 
 <p align="center"><a href="README.md">English</a></p>
 
@@ -15,7 +15,7 @@ Sonoma 14、Sequoia 15、Tahoe 26、macOS 27 · x86_64 · Eric-AirportItlwm 配�
 | 功能 | 系统 | 状态 |
 |---|---|---|
 | 隔空投送蓝牙发现 | macOS 14–27 | ✅ 可用 |
-| 即时热点与 BLE 私有地址配对 | macOS 14–27 | 🧪 实验性 |
+| 即时热点与 BLE 私有地址配对 | macOS 14–27 | ✅ 可用 |
 | AirPods / 蓝牙音频（A2DP） | macOS 12–27 | ✅ 可用 |
 | AirPods 空间音频与头部追踪 | macOS 14–27 | ✅ 可用 |
 
@@ -31,12 +31,18 @@ Sonoma 14、Sequoia 15、Tahoe 26、macOS 27 · x86_64 · Eric-AirportItlwm 配�
 
 ### 启动参数
 
-所有默认 Intel 蓝牙补丁均自动生效，无需维护分版本表：随构建变化的站点在加载时从 `/usr/sbin/bluetoothd` 自动推导，形态恒定的站点使用静态掩码匹配（同时包含 Tahoe/27 下的 APFS 压缩页 SIGBUS 修复）。仅 `-btlfxstoredkey`（macOS 26.4 `25E246`）默认关闭需手动启用。`-itlawdl` 为 Wi-Fi 独立参数。
+所有默认 Intel 蓝牙补丁均自动生效，无需维护分版本表：随构建变化的站点在加载时从 `/usr/sbin/bluetoothd` 自动推导，形态恒定的站点使用静态掩码匹配（同时包含 macOS 26–27 下的 APFS 压缩页 SIGBUS 修复）。仅 `-btlfxstoredkey` 默认关闭需手动启用。`-itlawdl` 为 Wi-Fi 独立参数。
 
 | 参数 | 作用 |
 |---|---|
 | `-btlfxoff` | 完全关闭 BlueToolFixup。 |
 | `-btlfxnointel` | 关闭所有默认 Intel 补丁，仍可通过下方单项开关单独启用。 |
+
+<details>
+<summary>单项控制与排查参数</summary>
+
+| 参数 | 作用 |
+|---|---|
 | `-btlfxnolocalkeys` | 关闭从本地 System 钥匙串读取已配对 LE 设备密钥的补丁。 |
 | `-btleadvlocalkeys` / `-btlfxlocalkeys` | 搭配 `-btlfxnointel` 时，单独启用本地钥匙串读取补丁。 |
 | `-btlfxnoirklist` | 关闭硬件 IRK 解析列表转换（`0xFCE9` → `0x2027/0x202d`）。 |
@@ -49,6 +55,8 @@ Sonoma 14、Sequoia 15、Tahoe 26、macOS 27 · x86_64 · Eric-AirportItlwm 配�
 | `-btlfxadvaddr` | 搭配 `-btlfxnointel` 时，单独启用逐广播集 LE 随机地址处理。 |
 | `-btlfxnodup` | 搭配 `-btlfxnointel -btlfxadvsets` 时，关闭扫描去重过滤。 |
 | `-btlfxstoredkey` | 在 macOS 26.4（`25E246`）上启用 Read Stored Link Key 回退描述符补丁。 |
+
+</details>
 
 ## 反馈问题
 

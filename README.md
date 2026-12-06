@@ -2,11 +2,11 @@
 
 <h1 align="center">Eric-BlueToolFixup</h1>
 <p align="center"><b>Intel Bluetooth AirDrop, Instant Hotspot, A2DP and AirPods Spatial Audio for macOS</b><br>
-Sonoma 14, Sequoia 15, Tahoe 26 and macOS 27 · x86_64 · a companion to Eric-AirportItlwm</p>
+macOS 14–27 · x86_64 · a companion to Eric-AirportItlwm</p>
 
 <p align="center">
 <a href="https://github.com/Ersiter/Eric-BlueToolFixup/releases/latest"><img src="https://img.shields.io/github/v/release/Ersiter/Eric-BlueToolFixup?label=release" alt="Latest release"></a>
-<img src="https://img.shields.io/badge/macOS-26%20Tahoe%20%7C%2015%20Sequoia%20%7C%2014%20Sonoma%20%7C%2027-blue" alt="Target macOS versions">
+<img src="https://img.shields.io/badge/macOS-14--27-blue" alt="macOS 14-27">
 <img src="https://img.shields.io/badge/arch-x86__64-lightgrey" alt="x86_64">
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0-green" alt="GPL-2.0 License"></a>
 </p>
@@ -22,7 +22,7 @@ Bluetooth companion to [Eric-AirportItlwm](https://github.com/Ersiter/Eric-Airpo
 | Feature | System | Status |
 |---|---|---|
 | AirDrop BLE discovery | macOS 14–27 | ✅ Works |
-| Instant Hotspot & BLE private-address pairing | macOS 14–27 | 🧪 Experimental |
+| Instant Hotspot & BLE private-address pairing | macOS 14–27 | ✅ Works |
 | AirPods / Bluetooth audio (A2DP) | macOS 12–27 | ✅ Works |
 | AirPods Spatial Audio & head tracking | macOS 14–27 | ✅ Works |
 
@@ -38,12 +38,18 @@ Install prerequisites in `Kernel → Add` in order, then download `BlueToolFixup
 
 ### Boot arguments
 
-All default Intel Bluetooth patches run automatically without per-version tables: build-dependent sites are derived from `/usr/sbin/bluetoothd` at load, and constant-shape sites use static masked patterns (including the Tahoe/27 APFS compressed-page SIGBUS fix). Only `-btlfxstoredkey` (macOS 26.4 `25E246`) is opt-in. `-itlawdl` in AirportItlwm operates independently.
+All default Intel Bluetooth patches run automatically without per-version tables: build-dependent sites are derived from `/usr/sbin/bluetoothd` at load, and constant-shape sites use static masked patterns (including the macOS 26–27 APFS compressed-page SIGBUS fix). Only `-btlfxstoredkey` is opt-in. `-itlawdl` in AirportItlwm operates independently.
 
 | Argument | Effect |
 |---|---|
 | `-btlfxoff` | Disable BlueToolFixup completely. |
-| `-btlfxnointel` | Disable all default Intel patches; individual flags below can still re-enable specific paths. |
+| `-btlfxnointel` | Disable all default Intel patches; individual switches below can still re-enable specific paths. |
+
+<details>
+<summary>Per-feature and diagnostic boot arguments</summary>
+
+| Argument | Effect |
+|---|---|
 | `-btlfxnolocalkeys` | Disable reading paired LE device keys from the local System keychain. |
 | `-btleadvlocalkeys` / `-btlfxlocalkeys` | Re-enable the local System keychain LE key read patch when using `-btlfxnointel`. |
 | `-btlfxnoirklist` | Disable the hardware IRK resolving-list translation (`0xFCE9` → `0x2027/0x202d`). |
@@ -55,7 +61,9 @@ All default Intel Bluetooth patches run automatically without per-version tables
 | `-btlfxnoadvaddr` | Disable the USB HCI per-set LE random-address hook. |
 | `-btlfxadvaddr` | Re-enable per-set LE random advertising addresses when using `-btlfxnointel`. |
 | `-btlfxnodup` | Re-enable scan duplicate filter bypass alongside `-btlfxnointel -btlfxadvsets`. |
-| `-btlfxstoredkey` | Enable the Read Stored Link Key fallback descriptor patch on macOS 26.4 (`25E246`). |
+| `-btlfxstoredkey` | Enable the Read Stored Link Key fallback descriptor patch (macOS 26.4 `25E246`). |
+
+</details>
 
 ## Reporting a problem
 
