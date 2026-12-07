@@ -706,46 +706,82 @@ static inline bool findDedupeAlSite(const Image &img, Site &site) {
 
 } // namespace detail
 
-static inline bool derive(const uint8_t *file, size_t size, Layout &out,
-                          bool wantIrk = true, bool wantAdvCap = true,
-                          bool wantLocalKeys = true, bool wantDedupeAl = true) {
-    out = Layout {};
-    if (!file || size < 32)
-        return false;
+static inline bool parseFatX86_64(const uint8_t *header, size_t headerSize, uint64_t fileSize,
+                                  uint64_t &sliceOffset, uint64_t &sliceSize) {
     using detail::be32;
-
-    const uint8_t *image = file;
-    size_t imageSize = size;
-    if (be32(file) == 0xcafebabe || be32(file) == 0xcafebabf) {
-        const bool fat64 = be32(file) == 0xcafebabf;
-        const uint32_t count = be32(file + 4);
-        if (count == 0 || count > 32)
-            return false;
-        const size_t entrySize = fat64 ? 32 : 20;
-        if (8 + size_t(count) * entrySize > size)
-            return false;
-        bool found = false;
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint8_t *entry = file + 8 + size_t(i) * entrySize;
-            if (be32(entry) != 0x01000007)
-                continue;
-            const uint64_t offset = fat64 ? (uint64_t(be32(entry + 8)) << 32 | be32(entry + 12)) : be32(entry + 8);
-            const uint64_t length = fat64 ? (uint64_t(be32(entry + 16)) << 32 | be32(entry + 20)) : be32(entry + 12);
-            if (offset > size || length > size - offset || length < 32)
-                return false;
-            image = file + offset;
-            imageSize = size_t(length);
-            found = true;
-            break;
-        }
-        if (!found)
-            return false;
+    if (!header || headerSize < 8 || fileSize < 32)
+        return false;
+    const uint32_t magic = be32(header);
+    if (magic != 0xcafebabe && magic != 0xcafebabf) {
+        sliceOffset = 0;
+        sliceSize = fileSize;
+        return true;
     }
+    const bool fat64 = magic == 0xcafebabf;
+    const uint32_t count = be32(header + 4);
+    if (count == 0 || count > 32)
+        return false;
+    const size_t entrySize = fat64 ? 32 : 20;
+    if (8 + size_t(count) * entrySize > headerSize)
+        return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t *entry = header + 8 + size_t(i) * entrySize;
+        if (be32(entry) != 0x01000007)
+            continue;
+        const uint64_t offset = fat64 ? (uint64_t(be32(entry + 8)) << 32 | be32(entry + 12)) : be32(entry + 8);
+        const uint64_t length = fat64 ? (uint64_t(be32(entry + 16)) << 32 | be32(entry + 20)) : be32(entry + 12);
+        if (offset > fileSize || length > fileSize - offset || length < 32)
+            return false;
+        sliceOffset = offset;
+        sliceSize = length;
+        return true;
+    }
+    return false;
+}
 
-    detail::Image img {};
-    if (!detail::parseMachO(image, imageSize, img))
+static inline bool parseMachOTextRange(const uint8_t *header, size_t headerSize, uint64_t sliceSize,
+                                       uint64_t &textFileOff, uint64_t &textSize, uint64_t &textVA) {
+    using detail::le32;
+    using detail::le64;
+    if (!header || headerSize < 32 || le32(header) != 0xfeedfacf)
+        return false;
+    const uint32_t ncmds = le32(header + 16);
+    const uint32_t sizeofcmds = le32(header + 20);
+    if (ncmds == 0 || sizeofcmds > headerSize - 32)
         return false;
 
+    size_t off = 32;
+    for (uint32_t i = 0; i < ncmds; ++i) {
+        if (off + 8 > 32 + sizeofcmds)
+            return false;
+        const uint32_t cmd = le32(header + off);
+        const uint32_t cmdsize = le32(header + off + 4);
+        if (cmdsize < 8 || off + cmdsize > 32 + sizeofcmds)
+            return false;
+        if (cmd == 0x19 && cmdsize >= 72 && memcmp(header + off + 8, "__TEXT", 6) == 0) {
+            const uint64_t vmaddr = le64(header + off + 24);
+            const uint64_t fileoff = le64(header + off + 40);
+            const uint64_t filesize = le64(header + off + 48);
+            if (fileoff > sliceSize || filesize > sliceSize - fileoff || filesize < 32)
+                return false;
+            textFileOff = fileoff;
+            textSize = filesize;
+            textVA = vmaddr;
+            return true;
+        }
+        off += cmdsize;
+    }
+    return false;
+}
+
+static inline bool deriveText(const uint8_t *text, size_t textSize, uint64_t textVA, Layout &out,
+                              bool wantIrk = true, bool wantAdvCap = true,
+                              bool wantLocalKeys = true, bool wantDedupeAl = true) {
+    memset(&out, 0, sizeof(out));
+    if (!text || textSize < 32)
+        return false;
+
+    detail::Image img { text, textSize, textVA };
     if (wantIrk) {
         out.valid = detail::findBuilders(img, out.bcm) &&
             detail::findWrapperSites(img, out.bcm, out.wrappers);
@@ -762,6 +798,23 @@ static inline bool derive(const uint8_t *file, size_t size, Layout &out,
 
     return out.valid || out.vscCount != 0 || out.advCapCount != 0 ||
         out.localKeyCount != 0 || out.hasDedupeAl;
+}
+
+static inline bool derive(const uint8_t *file, size_t size, Layout &out,
+                          bool wantIrk = true, bool wantAdvCap = true,
+                          bool wantLocalKeys = true, bool wantDedupeAl = true) {
+    memset(&out, 0, sizeof(out));
+    if (!file || size < 32)
+        return false;
+    uint64_t sliceOffset = 0, sliceSize = 0;
+    if (!parseFatX86_64(file, size, size, sliceOffset, sliceSize))
+        return false;
+    uint64_t textFileOff = 0, textSize = 0, textVA = 0;
+    if (!parseMachOTextRange(file + sliceOffset, size_t(sliceSize), sliceSize,
+                             textFileOff, textSize, textVA))
+        return false;
+    return deriveText(file + sliceOffset + textFileOff, size_t(textSize), textVA, out,
+                      wantIrk, wantAdvCap, wantLocalKeys, wantDedupeAl);
 }
 
 } // namespace runtime

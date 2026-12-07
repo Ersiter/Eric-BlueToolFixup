@@ -16,7 +16,9 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/usb/IOUSBHostDevice.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <sys/ubc.h>
+#include <sys/vnode.h>
 #include "BtdAdvAddress.hpp"
 #include "BtdIrk.hpp"
 #include "BtdRuntime.hpp"
@@ -196,10 +198,110 @@ static bool shouldPatchIrkList = false;
 
 // Build-dependent sites (IRK wrapper jumps, VSC port/chip patches, string-anchored
 // advCap vtable queries, string-anchored localKeys calls, and al-family scan dedupe)
-// are derived from on-disk /usr/sbin/bluetoothd at load time (BtdRuntime.hpp);
+// are derived from on-disk /usr/sbin/bluetoothd after rootfs mounts (BtdRuntime.hpp);
 // constant-shape sites use zero-maintenance static masked tables (BtdSiteTable.hpp).
 static btd::runtime::Layout btdRuntime;
 static bool btdRuntimeReady = false;
+static thread_call_t btdDeriveCall = nullptr;
+static constexpr uint32_t kDeriveIdle = 0;
+static constexpr uint32_t kDeriveScheduled = 1;
+static constexpr uint32_t kDeriveScanning = 2;
+static constexpr uint32_t kDeriveDone = 3;
+static uint32_t btdDeriveState = kDeriveIdle;
+static bool loggedRuntimeNotReady = false;
+
+static void deriveBluetoothdWorker(thread_call_param_t, thread_call_param_t) {
+    static constexpr size_t kHeaderReadSize = 16384;
+    static constexpr size_t kMaxFileSize = 64 * 1024 * 1024;
+    static constexpr size_t kMaxTextSize = 32 * 1024 * 1024;
+    const char *stage = "context";
+    int err = 0;
+    uint8_t *textBuf = nullptr;
+    uint64_t textSize = 0;
+    uint64_t textVA = 0;
+
+    vfs_context_t ctxt = vfs_context_create(nullptr);
+    if (ctxt) {
+        vnode_t vp = NULLVP;
+        stage = "open";
+        err = vnode_open("/usr/sbin/bluetoothd", FREAD, 0, 0, &vp, ctxt);
+        if (err == 0 && vp != NULLVP) {
+            stage = "size";
+            const size_t fileSize = FileIO::readFileSize(vp, ctxt);
+            if (fileSize >= 32 && fileSize <= kMaxFileSize) {
+                stage = "header-alloc";
+                uint8_t *hdr = Buffer::create<uint8_t>(kHeaderReadSize);
+                if (hdr) {
+                    const size_t fatRead = fileSize < kHeaderReadSize ? fileSize : kHeaderReadSize;
+                    stage = "fat-read";
+                    err = FileIO::readFileData(hdr, 0, fatRead, vp, ctxt);
+                    uint64_t sliceOffset = 0, sliceSize = 0;
+                    if (err == 0 && btd::runtime::parseFatX86_64(hdr, fatRead, fileSize, sliceOffset, sliceSize)) {
+                        const size_t machRead = sliceSize < kHeaderReadSize ? size_t(sliceSize) : kHeaderReadSize;
+                        stage = "macho-read";
+                        if (sliceOffset != 0)
+                            err = FileIO::readFileData(hdr, static_cast<off_t>(sliceOffset), machRead, vp, ctxt);
+                        uint64_t textFileOff = 0;
+                        if (err == 0 && btd::runtime::parseMachOTextRange(hdr, machRead, sliceSize,
+                                                                          textFileOff, textSize, textVA) &&
+                            textSize <= kMaxTextSize &&
+                            sliceOffset + textFileOff + textSize <= fileSize) {
+                            stage = "text-alloc";
+                            textBuf = Buffer::create<uint8_t>(size_t(textSize));
+                            if (textBuf) {
+                                stage = "text-read";
+                                err = FileIO::readFileData(textBuf,
+                                    static_cast<off_t>(sliceOffset + textFileOff), size_t(textSize), vp, ctxt);
+                                if (err != 0) {
+                                    Buffer::deleter(textBuf);
+                                    textBuf = nullptr;
+                                }
+                            } else {
+                                err = ENOMEM;
+                            }
+                        } else if (err == 0) {
+                            stage = "macho-parse";
+                            err = EINVAL;
+                        }
+                    } else if (err == 0) {
+                        stage = "fat-parse";
+                        err = EINVAL;
+                    }
+                    Buffer::deleter(hdr);
+                } else {
+                    err = ENOMEM;
+                }
+            } else {
+                err = EINVAL;
+            }
+            vnode_close(vp, FREAD, ctxt);
+        }
+        vfs_context_rele(ctxt);
+    } else {
+        err = ENOMEM;
+    }
+
+    // Vnode is closed before scanning so bluetoothd cs_validate_page can safely wait for scan completion.
+    __atomic_store_n(&btdDeriveState, kDeriveScanning, __ATOMIC_RELEASE);
+
+    bool ok = false;
+    if (textBuf) {
+        stage = "derive";
+        ok = btd::runtime::deriveText(textBuf, size_t(textSize), textVA, btdRuntime,
+            shouldPatchIrkList, shouldPatchSpecAdvSets, shouldPatchLocalKeys, shouldPatchScanDuplicates);
+        Buffer::deleter(textBuf);
+    }
+
+    __atomic_store_n(&btdRuntimeReady, ok, __ATOMIC_RELEASE);
+    __atomic_store_n(&btdDeriveState, kDeriveDone, __ATOMIC_RELEASE);
+
+    if (ok)
+        SYSLOG(MODULE_SHORT, "[runtime] layout: wrappers=%zu vsc=%zu advCap=%zu localKeys=%zu dedupeAl=%d",
+               btdRuntime.wrapperCount, btdRuntime.vscCount, btdRuntime.advCapCount,
+               btdRuntime.localKeyCount, btdRuntime.hasDedupeAl);
+    else
+        SYSLOG(MODULE_SHORT, "[runtime] bluetoothd site derivation failed (stage=%s err=%d)", stage, err);
+}
 
 static mach_vm_address_t orig_device_request {};
 static IOLock *advAddressLock = nullptr;
@@ -888,7 +990,16 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
     int pathlen = PATH_MAX;
     FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
     static constexpr size_t dirLength = sizeof("/usr/sbin/")-1;
-    if (vn_getpath(vp, path, &pathlen) == 0 && UNLIKELY(strncmp(path, "/usr/sbin/", dirLength) == 0)) {
+    if (vn_getpath(vp, path, &pathlen) == 0) {
+        // Trigger one-shot background derivation on the first userspace binary after rootfs mounts (e.g. /sbin/launchd).
+        if (UNLIKELY(__atomic_load_n(&btdDeriveState, __ATOMIC_ACQUIRE) == kDeriveIdle) &&
+            btdDeriveCall && strcmp(path, "/usr/sbin/bluetoothd") != 0) {
+            uint32_t expected = kDeriveIdle;
+            if (__atomic_compare_exchange_n(&btdDeriveState, &expected, kDeriveScheduled, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                thread_call_enter(btdDeriveCall);
+        }
+        if (UNLIKELY(strncmp(path, "/usr/sbin/", dirLength) == 0)) {
         if (strcmp(path + dirLength, "BlueTool") == 0) {
             bool patched = searchAndPatch(data, PAGE_SIZE, path, kSkipUpdateFilePathOriginal, kSkipUpdateFilePathPatched);
             if (shouldPatchBoardId)
@@ -897,6 +1008,20 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
                 rememberPatchedPage(patchedBlueTool, vp, page_offset);
         }
         else if (strcmp(path + dirLength, "bluetoothd") == 0) {
+            // If the worker has already closed the vnode and is only scanning RAM, wait briefly for completion.
+            if (UNLIKELY(__atomic_load_n(&btdDeriveState, __ATOMIC_ACQUIRE) == kDeriveScanning)) {
+                for (int waited = 0; waited < 200 &&
+                     __atomic_load_n(&btdDeriveState, __ATOMIC_ACQUIRE) == kDeriveScanning; ++waited)
+                    IOSleep(1);
+            }
+            const bool runtimeReady = __atomic_load_n(&btdRuntimeReady, __ATOMIC_ACQUIRE);
+            if (!runtimeReady && btdDeriveCall &&
+                __atomic_load_n(&btdDeriveState, __ATOMIC_ACQUIRE) != kDeriveDone &&
+                !loggedRuntimeNotReady) {
+                loggedRuntimeNotReady = true;
+                SYSLOG(MODULE_SHORT, "[runtime] bluetoothd validated before deferred derivation completed (state=%u)",
+                       __atomic_load_n(&btdDeriveState, __ATOMIC_RELAXED));
+            }
             bool patched = false;
             if (shouldPatchStoredKey && KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE,
                 kStoredKeyOriginal, sizeof(kStoredKeyOriginal), kStoredKeyPatched, sizeof(kStoredKeyPatched))) {
@@ -917,7 +1042,7 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
                 patched |= searchAndPatchWithMask(data, PAGE_SIZE, path, kSkipAddressCheckOriginal, kSkipAddressCheckMask, kSkipAddressCheckPatched, kSkipAddressCheckMask);
             if (shouldPatchScanDuplicates) {
                 bool dedupPatched = applyMaskedGroup(btd::sites::kScanDedupe, const_cast<void *>(data), "scan", path);
-                if (btdRuntimeReady && btdRuntime.hasDedupeAl)
+                if (runtimeReady && btdRuntime.hasDedupeAl)
                     dedupPatched |= applyDerivedSite(btdRuntime.dedupeAl, const_cast<void *>(data), "scan", path);
                 if (dedupPatched) {
                     SYSLOG(MODULE_SHORT, "[scan] disabled extended scan duplicate filtering in %s", path);
@@ -933,13 +1058,13 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
                 }
             }
             if (shouldPatchSpecAdvSets) {
-                if (btdRuntimeReady) {
+                if (runtimeReady) {
                     for (size_t i = 0; i < btdRuntime.advCapCount; ++i)
                         patched |= applyDerivedSite(btdRuntime.advCap[i], const_cast<void *>(data), "advsets", path);
                 }
                 patched |= applyMaskedGroup(btd::sites::kAdvSets, const_cast<void *>(data), "advsets", path);
             }
-            if (shouldPatchLocalKeys && btdRuntimeReady) {
+            if (shouldPatchLocalKeys && runtimeReady) {
                 bool pageHadKeys = false;
                 for (size_t i = 0; i < btdRuntime.localKeyCount; ++i)
                     pageHadKeys |= applyDerivedSite(btdRuntime.localKeys[i], const_cast<void *>(data), "localkeys", path);
@@ -948,7 +1073,7 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
                     setRootProperty32("BlueToolLocalKeys", bumpCounter32(localKeysPageCount));
                 }
             }
-            if (shouldPatchIrkList && btdRuntimeReady) {
+            if (shouldPatchIrkList && runtimeReady) {
                 bool pageHadIrk = false;
                 for (size_t i = 0; i < btdRuntime.wrapperCount; ++i)
                     pageHadIrk |= applyDerivedSite(btdRuntime.wrappers[i], const_cast<void *>(data), "irklist", path);
@@ -963,6 +1088,7 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
                 patched |= applyMaskedGroup(btd::sites::kSpatialAudio, const_cast<void *>(data), "spatial", path);
             if (patched)
                 rememberPatchedPage(patchedBluetoothd, vp, page_offset);
+        }
         }
     }
 }
@@ -1100,19 +1226,14 @@ static void pluginStart() {
         if (shouldPatchIrkList)
             setRootProperty32("BlueToolIrkPatches", 0);
         if (shouldPatchIrkList || shouldPatchSpecAdvSets || shouldPatchLocalKeys || shouldPatchScanDuplicates) {
-            size_t fileSize = 0;
-            uint8_t *file = FileIO::readFileToBuffer("/usr/sbin/bluetoothd", fileSize);
-            if (file) {
-                btdRuntimeReady = btd::runtime::derive(file, fileSize, btdRuntime,
-                    shouldPatchIrkList, shouldPatchSpecAdvSets, shouldPatchLocalKeys, shouldPatchScanDuplicates);
-                Buffer::deleter(file);
-            }
-            if (btdRuntimeReady)
-                SYSLOG(MODULE_SHORT, "[runtime] layout: wrappers=%zu vsc=%zu advCap=%zu localKeys=%zu dedupeAl=%d",
-                       btdRuntime.wrapperCount, btdRuntime.vscCount, btdRuntime.advCapCount,
-                       btdRuntime.localKeyCount, btdRuntime.hasDedupeAl);
+            // Do NOT read /usr/sbin/bluetoothd here: onPatcherLoadForce runs before rootfs is mounted
+            // (rootvnode is NULL) and vnode_open hangs/panics in earliest boot. Defer to a thread_call
+            // triggered once rootfs is live on the first cs_validate_page call.
+            btdDeriveCall = thread_call_allocate(deriveBluetoothdWorker, nullptr);
+            if (btdDeriveCall)
+                SYSLOG(MODULE_SHORT, "[runtime] deferred bluetoothd site derivation until rootfs mount");
             else
-                SYSLOG(MODULE_SHORT, "[runtime] bluetoothd site derivation failed");
+                SYSLOG(MODULE_SHORT, "[runtime] failed to allocate derivation thread call");
         }
         if (shouldPatchLocalKeys)
             SYSLOG(MODULE_SHORT, "[localkeys] local System keychain fallback enabled for signature-matched builds");
